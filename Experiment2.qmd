@@ -1,0 +1,2180 @@
+---
+title: "Ancestral State reconstruccion with no tree...?"
+format: html
+editor: visual
+---
+
+## Experiment N2 - Nov - 2025 (BD tree)
+
+**Question:** We could predict Ancestral states on internal node, using only the pool of tip values.
+
+**Statement:** Simulated internal nodes will keep implicit the tree's structure and the Gaussian process from BM model. So, even when it is not explicit in the model we still have indirectly access to it.
+
+**Guess:** MSE will increase when we increase the model complexity and change the tree structure, redicing the predictable power. So, that high unexplained variance will be product becuase of the unknown covaraince matrix or the lack of patristic distances and stochastic process of the model itself.
+
+## **Experiment design:**
+
+There are different methods I want to test here: Multivariate ridge regression (Because of BM is a Gaussian process, maybe I should move the sigma too), Multilayer Perceptron (when increase the complexity OU, EB, and BM+mu) and Autoencoders (using asking intervals for all models together - I am not sure about the architecture yet).
+
+Initially, I will fix a BD tree of 36 tip and simulate 300 BM-traits. I will to run the ridge regression with 70% of the data set and evaluate this model using 30%.
+
+Then, I will repeat the exercise for BM+mu and OU, one by time. Then challenge every trained model (under BM, BM,OU), evaluating the prediction performance using another topology.
+
+I will keep the topology and put together the simulation from BM,OU and BM+mu in the same pool of data. I will do a systematic sampling per class and train a ridge model to check how It work when increase the noise and reduce the linearity. As in the first step, I will to run the ridge regression with 70% of the data set and evaluate this model using 30%.
+
+I will repeat the experiment under other method which are least sensible to nonlinearity, also they learn better under high heterogeneity, thus, I avoid the overfiting (something that I think it will explain the results with ridged in the first part.)
+
+## Tree and traits simulation: BM Model + fix tree
+
+Build the function to structure data
+
+```{r}
+set.seed(999)
+
+
+# libraries
+library(ape)
+library(phytools)
+library(glmnet)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(viridis)
+```
+
+Fix the initial tree
+
+```{r}
+
+tree <- pbtree(b = 0.7, d = 0.3, n = 50, scale = 1.0)
+
+```
+
+Set the database function.
+
+```{r}
+# Get the initial database
+
+simulate_BM_DataBase <- function(tree = tree,
+                       sig2 = 0.7, nTraitSim = 1000, valFract = 0.3){
+  BM_DataBase <- list()
+  BM_DataBase$tree <- tree 
+  BM_DataBase$Ntip <- length(BM_DataBase$tree$tip.label)
+  BM_DataBase$Nnode <- BM_DataBase$tree$Nnode
+  BM_DataBase$ids <- as.character((BM_DataBase$Ntip + 1):(BM_DataBase$Ntip +   BM_DataBase$Nnode))
+  BM_DataBase$BMtraits <- fastBM(tree = BM_DataBase$tree, sig2 = sig2, internal = TRUE, nsim = nTraitSim)
+  
+ 
+  # matix
+  BM_DataBase$traitTips <- t(BM_DataBase$BMtraits[1:BM_DataBase$Ntip, , drop = FALSE ])                  
+  colnames(BM_DataBase$traitTips) <- BM_DataBase$tree$tip.label
+  
+  BM_DataBase$traitNodes <-t(BM_DataBase$BMtraits[(BM_DataBase$Ntip+1):(BM_DataBase$Ntip+BM_DataBase$Nnode),
+                                                   , drop = FALSE])
+  
+  colnames(BM_DataBase$traitNodes) <- BM_DataBase$ids
+  
+  
+
+  # Split data 
+  #Sampling
+  
+  trainID <- sample(x = 1:nTraitSim,size =  floor((1 - valFract) * nTraitSim),replace = FALSE)
+  BM_DataBase$trainID <- trainID
+  BM_DataBase$valID   <- setdiff(1:nTraitSim, trainID)
+  ## training
+  BM_DataBase$train$X <- BM_DataBase$traitTips[trainID, , drop = FALSE]
+  BM_DataBase$train$Y <- BM_DataBase$traitNodes[trainID, , drop = FALSE]
+  
+  ## Validation
+
+  BM_DataBase$val$X <- BM_DataBase$traitTips[-trainID, , drop = FALSE]
+  BM_DataBase$val$Y <- BM_DataBase$traitNodes[-trainID, , drop = FALSE]
+  
+  return(BM_DataBase)
+}
+
+
+
+
+
+
+```
+
+1)  get the database for training and validation
+
+```{r}
+BM_DataBase <- simulate_BM_DataBase( tree = tree ,sig2 = 0.7,nTraitSim = 1000,valFract = 0.3)
+
+str(BM_DataBase)
+```
+
+# Multiresponse ridge regression
+
+Our dataset has 500 simulation of trait under BM model from only one topology. Now, I will train a ridge model, using multiresponse Gaussian model and using k fold cross-validation to measure the mean standard error and choose the best lambda.
+
+```{r}
+# glmnet supports multiresponse Gaussian when Y is a matrix
+
+ridged_CV_BM <- cv.glmnet(
+  x = BM_DataBase$train$X,
+  y = BM_DataBase$train$Y,
+  alpha = 0,
+    family = "mgaussian",
+    standardize = TRUE,
+    gamma = c(0, 0.25, 0.5, 0.75, 1),
+    type.measure = "mse",
+    nfolds = 10
+)
+
+
+
+# Mean Square Error in training ()
+ridged_CV_BM
+
+
+
+
+```
+
+3.  Validation: using the other 30% (The validation set) and the best lambda selected from the training data, I will predict the internal nodes.
+
+```{r}
+
+# Best lambda fro predictions
+lambda_opt <- ridged_CV_BM$lambda.min
+
+
+#Fit final model at lambda_opt 
+Nodeshat_val_BM <- predict(ridged_CV_BM, newx = BM_DataBase$val$X, s = lambda_opt)[,,1]  # 
+```
+
+4.  Test : Considering that we have the actual values, I want to see how good the prediction was by calculation the Mean Square Error and the R2 per node.
+
+```{r}
+
+# MSE
+mse_val <- mean((BM_DataBase$val$Y - Nodeshat_val_BM)^2)
+
+
+# extract the R2 per node
+ r2_vec <- function(Ytrue, Ypred) {
+    vapply(seq_len(ncol(Ytrue)), function(j){
+      y <- Ytrue[, j]; yp <- Ypred[, j]
+      1 - sum((y - yp)^2) / sum((y - mean(y))^2)
+    }, numeric(1))
+  }
+  
+
+
+
+  r2_val  <- r2_vec(Ytrue = BM_DataBase$val$Y, Ypred = Nodeshat_val_BM)
+
+  
+  
+  
+    cat("\n=== ONE RIDGE EXPERIMENT ===\n")
+  cat(sprintf("Tips: %d | Internals: %d | Sims: 500\n", BM_DataBase$Ntip, BM_DataBase$Nnode))
+  cat(sprintf("lambda*: %.4g | standardize=FALSE | folds=10\n",
+              lambda_opt))
+  cat(sprintf(" Test MSE: %.4f\n", mse_val))
+  cat(sprintf("Test R2 median: %.3f | IQR: %.3f / %.3f\n",
+              median(r2_val, na.rm=TRUE),
+              quantile(r2_val, .25, na.rm=TRUE),
+              quantile(r2_val, .75, na.rm=TRUE)))
+  
+ 
+
+```
+
+```{r}
+ r2_df <- data.frame(
+  node = colnames(Nodeshat_val_BM),
+  R2   = r2_val
+)
+
+ggplot(r2_df, aes(x = reorder(node, R2), y = R2)) +
+  geom_col(fill = "skyblue") +
+  coord_flip() +
+  theme_minimal(base_size = 12) +
+  labs(
+    title = "R² per Internal Node (Test Set)",
+    x = "Internal Node ID",
+    y = "R²"
+  )
+
+```
+
+```{r}
+# Predictions (your object)
+Yhat_val <- Nodeshat_val_BM                  # nsim_val × Nnode
+
+# Ground truth (adjust name if different)
+Yval <- BM_DataBase$val$Y                  # nsim_val × Nnode
+
+# quick sanity check
+stopifnot(all(dim(Yhat_val) == dim(Yval)),
+          all(colnames(Yhat_val) == colnames(Yval)))
+
+
+# long format
+pick_nodes <- colnames(Yval)               # or sample a subset
+df <- data.frame(
+  node = rep(pick_nodes, each = nrow(Yval)),
+  true = as.vector(as.matrix(Yval[, pick_nodes, drop = FALSE])),
+  pred = as.vector(as.matrix(Yhat_val[, pick_nodes, drop = FALSE]))
+)
+
+df$node_lab <- factor(df$node, levels = pick_nodes,
+                      labels = paste0(pick_nodes, "  (R²=",
+                                      sprintf("%.2f", r2_val), ")"))
+
+ggplot(df, aes(true, pred)) +
+  geom_point(alpha = 0.6) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, color = "gray40") +
+  facet_wrap(~ node_lab, scales = "free") +
+  theme_minimal(base_size = 12) +
+  labs(title = "Predicted vs True with per-node R² (validation)",
+       x = "True", y = "Predicted")
+
+
+```
+
+```{r}
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+
+# Assuming:
+#  - Yhat_val = predicted internal node values (Nodeshat_val)
+#  - Yval     = true internal node values (BM_DataBase$val$Y)
+
+# Convert both to long format and tag their source
+df_true <- as.data.frame(Yval) %>%
+  mutate(sim = 1:n()) %>%
+  pivot_longer(-sim, names_to = "node", values_to = "value") %>%
+  mutate(type = "True")
+
+df_pred <- as.data.frame(Yhat_val) %>%
+  mutate(sim = 1:n()) %>%
+  pivot_longer(-sim, names_to = "node", values_to = "value") %>%
+  mutate(type = "Predicted")
+
+# Combine both
+df_all <- bind_rows(df_true, df_pred)
+```
+
+Check standard deviation on residual across the tree.
+
+```{r}
+
+# Predictions (your object)
+Yhat_te <- Nodeshat_val_BM                   # nsim_val × Nnode
+
+# Ground truth (adjust name if different)
+Yte <- BM_DataBase$val$Y 
+
+# Compute residuals and depth
+residuals_mat <- Yte - Yhat_te
+sd_emp <- apply(residuals_mat, 2, sd)
+
+depth_all <- tapply(nodeHeights(BM_DataBase$tree)[,2], BM_DataBase$tree$edge[,2], mean)
+Ntip <- length(BM_DataBase$tree$tip.label)
+internal_ids <- as.character((BM_DataBase$Ntip+1):(BM_DataBase$Ntip+BM_DataBase$tree$Nnode))
+depth_internal <- depth_all[internal_ids]
+
+df_unc <- data.frame(
+  node = internal_ids,
+  depth = as.numeric(depth_internal),
+  sd_emp = as.numeric(sd_emp[internal_ids]),
+  R2 = r2_df$R2[match(internal_ids, r2_df$node)]
+)
+
+
+
+ggplot(df_unc, aes(x = depth, y = sd_emp)) +
+  geom_point(aes(color = R2), size = 3, alpha = 0.8) +
+  geom_text(
+    aes(label = node),
+    size = 3,
+    nudge_y = 0.003,
+    show.legend = FALSE
+  ) +
+  scale_color_viridis_c(option = "plasma", end = 0.9) +
+  geom_smooth(method = "loess", se = TRUE, color = "black") +
+  theme_minimal(base_size = 12) +
+  labs(
+    title = "Uncertainty (Residual SD) vs Node Depth",
+    x = "Distance from Root",
+    y = "Residual SD",
+    color = "R²"
+  )
+
+
+```
+
+```{r}
+# Vector of R2 per internal node, in node-number order
+# Internal nodes in 'ape' are numbered: Ntip+1 ... Ntip+Nnode
+Ntip  <- length(tree$tip.label)
+Nnode <- tree$Nnode
+internal_nodes <- (Ntip + 1):(Ntip + Nnode)
+
+# Match df_unc$R2 to this ordering
+r2_internal <- df_unc$R2[match(as.character(internal_nodes), df_unc$node)]
+
+# Handle NAs (if any)
+r2_internal_clean <- r2_internal
+r2_internal_clean[is.na(r2_internal_clean)] <- min(r2_internal_clean, na.rm = TRUE)
+
+# Scale R2 to [0,1]
+r2_scaled <- (r2_internal_clean - min(r2_internal_clean, na.rm = TRUE)) /
+             (max(r2_internal_clean, na.rm = TRUE) - min(r2_internal_clean, na.rm = TRUE))
+
+# Build colors with the same palette as ggplot (plasma, end=0.9)
+pal <- viridis(100, option = "plasma", end = 0.9)
+node_cols <- pal[ pmax(1, pmin(100, floor(r2_scaled * 99) + 1)) ]
+
+
+# Basic tree plot
+plot(tree, show.tip.label = TRUE,show.node.label = TRUE, cex = 0.7)
+
+# Add colored circles at internal nodes
+nodelabels(text = internal_nodes,
+  bg   = node_cols,
+  cex  = 1.2
+)
+```
+
+## Tree and traits simulation: BM+mu Model + fix tree
+
+```{r}
+simulate_BMmu_DataBase <- function(tree,
+                                   sig2 = 0.7,
+                                   mu = 0.5,        # <--- directional trend per unit time
+                                   nTraitSim = 1000,
+                                   valFract = 0.3) {
+  BMmu_DataBase <- list()
+  
+  # Basic tree info
+  BMmu_DataBase$tree  <- tree 
+  BMmu_DataBase$Ntip  <- length(tree$tip.label)
+  BMmu_DataBase$Nnode <- tree$Nnode
+  BMmu_DataBase$ids   <- as.character((BMmu_DataBase$Ntip + 1):
+                                      (BMmu_DataBase$Ntip + BMmu_DataBase$Nnode))
+  
+  # Simulate BM + mu (directional trend)
+  # fastBM: a = root state (default 0), mu = trend
+  BMmu_DataBase$BMtraits <- fastBM(
+    tree     = BMmu_DataBase$tree,
+    sig2     = sig2,
+    a        = 0,        # root state; change if you want
+    mu       = mu,       # directional trend
+    internal = TRUE,
+    nsim     = nTraitSim
+  )
+  
+  # Matrix of tip traits: sims x tips
+  BMmu_DataBase$traitTips <- t(BMmu_DataBase$BMtraits[1:BMmu_DataBase$Ntip, , drop = FALSE])
+  colnames(BMmu_DataBase$traitTips) <- BMmu_DataBase$tree$tip.label
+  
+  # Matrix of internal node traits: sims x nodes
+  BMmu_DataBase$traitNodes <- t(
+    BMmu_DataBase$BMtraits[
+      (BMmu_DataBase$Ntip + 1):(BMmu_DataBase$Ntip + BMmu_DataBase$Nnode),
+      , drop = FALSE
+    ]
+  )
+  colnames(BMmu_DataBase$traitNodes) <- BMmu_DataBase$ids
+  
+  # Split into train / validation
+  n <- nTraitSim
+  n_tr <- floor((1 - valFract) * n)
+  trainID <- sample(x = 1:n, size = n_tr, replace = FALSE)
+  
+  BMmu_DataBase$trainID <- trainID
+  BMmu_DataBase$valID   <- setdiff(1:nTraitSim, trainID)
+  
+  # Training set
+  BMmu_DataBase$train <- list()
+  BMmu_DataBase$train$X <- BMmu_DataBase$traitTips[trainID, , drop = FALSE]
+  BMmu_DataBase$train$Y <- BMmu_DataBase$traitNodes[trainID, , drop = FALSE]
+  
+  # Validation set
+  BMmu_DataBase$val <- list()
+  BMmu_DataBase$val$X <- BMmu_DataBase$traitTips[-trainID, , drop = FALSE]
+  BMmu_DataBase$val$Y <- BMmu_DataBase$traitNodes[-trainID, , drop = FALSE]
+  
+  return(BMmu_DataBase)
+}
+
+```
+
+1)  get the database for training and validation
+
+```{r}
+BMmu_DataBase <- simulate_BMmu_DataBase( tree = tree ,sig2 = 0.7,nTraitSim = 1000,valFract = 0.3)
+
+str(BMmu_DataBase)
+```
+
+# Multiresponse ridge regression
+
+Our dataset has 500 simulation of trait under BM model from only one topology. Now, I will train a ridge model, using multiresponse Gaussian model and using k fold cross-validation to measure the mean standard error and choose the best lambda.
+
+```{r}
+# glmnet supports multiresponse Gaussian when Y is a matrix
+
+ridged_CV_BMmu <- cv.glmnet(
+  x = BMmu_DataBase$train$X,
+  y = BMmu_DataBase$train$Y,
+  alpha = 0,
+    family = "mgaussian",
+    standardize = TRUE,
+    gamma = c(0, 0.25, 0.5, 0.75, 1),
+    type.measure = "mse",
+    nfolds = 10
+)
+
+
+
+# Mean Square Error in training ()
+ridged_CV_BMmu
+
+
+
+
+```
+
+3.  Validation: using the other 30% (The validation set) and the best lambda selected from the training data, I will predict the internal nodes.
+
+```{r}
+
+# Best lambda fro predictions
+lambda_opt <- ridged_CV_BMmu$lambda.min
+
+
+#Fit final model at lambda_opt 
+Nodeshat_val_BMmu <- predict(ridged_CV_BMmu, newx = BMmu_DataBase$val$X, s = lambda_opt)[,,1]  # 
+```
+
+4.  Test : Considering that we have the actual values, I want to see how good the prediction was by calculation the Mean Square Error and the R2 per node.
+
+```{r}
+
+# MSE
+mse_val <- mean((BMmu_DataBase$val$Y - Nodeshat_val_BMmu)^2)
+
+
+# extract the R2 per node
+ r2_vec <- function(Ytrue, Ypred) {
+    vapply(seq_len(ncol(Ytrue)), function(j){
+      y <- Ytrue[, j]; yp <- Ypred[, j]
+      1 - sum((y - yp)^2) / sum((y - mean(y))^2)
+    }, numeric(1))
+  }
+  
+
+
+
+  r2_val  <- r2_vec(Ytrue = BMmu_DataBase$val$Y, Ypred = Nodeshat_val_BMmu)
+
+  
+  
+  
+    cat("\n=== ONE RIDGE EXPERIMENT ===\n")
+  cat(sprintf("Tips: %d | Internals: %d | Sims: 500\n", BMmu_DataBase$Ntip, BMmu_DataBase$Nnode))
+  cat(sprintf("lambda*: %.4g | standardize=FALSE | folds=10\n",
+              lambda_opt))
+  cat(sprintf(" Test MSE: %.4f\n", mse_val))
+  cat(sprintf("Test R2 median: %.3f | IQR: %.3f / %.3f\n",
+              median(r2_val, na.rm=TRUE),
+              quantile(r2_val, .25, na.rm=TRUE),
+              quantile(r2_val, .75, na.rm=TRUE)))
+  
+ 
+
+```
+
+```{r}
+ r2_df <- data.frame(
+  node = colnames(Nodeshat_val_BMmu),
+  R2   = r2_val
+)
+
+ggplot(r2_df, aes(x = reorder(node, R2), y = R2)) +
+  geom_col(fill = "skyblue") +
+  coord_flip() +
+  theme_minimal(base_size = 12) +
+  labs(
+    title = "R² per Internal Node (Test Set)",
+    x = "Internal Node ID",
+    y = "R²"
+  )
+
+```
+
+```{r}
+# Predictions (your object)
+Yhat_val <- Nodeshat_val_BMmu                   # nsim_val × Nnode
+
+# Ground truth (adjust name if different)
+Yval <- BMmu_DataBase$val$Y                  # nsim_val × Nnode
+
+# quick sanity check
+stopifnot(all(dim(Yhat_val) == dim(Yval)),
+          all(colnames(Yhat_val) == colnames(Yval)))
+
+
+# long format
+pick_nodes <- colnames(Yval)               # or sample a subset
+df <- data.frame(
+  node = rep(pick_nodes, each = nrow(Yval)),
+  true = as.vector(as.matrix(Yval[, pick_nodes, drop = FALSE])),
+  pred = as.vector(as.matrix(Yhat_val[, pick_nodes, drop = FALSE]))
+)
+
+df$node_lab <- factor(df$node, levels = pick_nodes,
+                      labels = paste0(pick_nodes, "  (R²=",
+                                      sprintf("%.2f", r2_val), ")"))
+
+ggplot(df, aes(true, pred)) +
+  geom_point(alpha = 0.6) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, color = "gray40") +
+  facet_wrap(~ node_lab, scales = "free") +
+  theme_minimal(base_size = 12) +
+  labs(title = "Predicted vs True with per-node R² (validation)",
+       x = "True", y = "Predicted")
+
+
+```
+
+```{r}
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+
+# Assuming:
+#  - Yhat_val = predicted internal node values (Nodeshat_val_BMmu)
+#  - Yval     = true internal node values (BMmu_DataBase$val$Y)
+
+# Convert both to long format and tag their source
+df_true <- as.data.frame(Yval) %>%
+  mutate(sim = 1:n()) %>%
+  pivot_longer(-sim, names_to = "node", values_to = "value") %>%
+  mutate(type = "True")
+
+df_pred <- as.data.frame(Yhat_val) %>%
+  mutate(sim = 1:n()) %>%
+  pivot_longer(-sim, names_to = "node", values_to = "value") %>%
+  mutate(type = "Predicted")
+
+# Combine both
+df_all <- bind_rows(df_true, df_pred)
+```
+
+Check standard deviation on residual across the tree.
+
+```{r}
+
+# Predictions (your object)
+Yhat_te <- Nodeshat_val_BMmu                   # nsim_val × Nnode
+
+# Ground truth (adjust name if different)
+Yte <- BMmu_DataBase$val$Y 
+
+# Compute residuals and depth
+residuals_mat <- Yte - Yhat_te
+sd_emp <- apply(residuals_mat, 2, sd)
+
+depth_all <- tapply(nodeHeights(BMmu_DataBase$tree)[,2], BMmu_DataBase$tree$edge[,2], mean)
+Ntip <- length(BMmu_DataBase$tree$tip.label)
+internal_ids <- as.character((BMmu_DataBase$Ntip+1):(BMmu_DataBase$Ntip+BMmu_DataBase$tree$Nnode))
+depth_internal <- depth_all[internal_ids]
+
+df_unc <- data.frame(
+  node = internal_ids,
+  depth = as.numeric(depth_internal),
+  sd_emp = as.numeric(sd_emp[internal_ids]),
+  R2 = r2_df$R2[match(internal_ids, r2_df$node)]
+)
+
+
+
+ggplot(df_unc, aes(x = depth, y = sd_emp)) +
+  geom_point(aes(color = R2), size = 3, alpha = 0.8) +
+  geom_text(
+    aes(label = node),
+    size = 3,
+    nudge_y = 0.003,
+    show.legend = FALSE
+  ) +
+  scale_color_viridis_c(option = "plasma", end = 0.9) +
+  geom_smooth(method = "loess", se = TRUE, color = "black") +
+  theme_minimal(base_size = 12) +
+  labs(
+    title = "Uncertainty (Residual SD) vs Node Depth",
+    x = "Distance from Root",
+    y = "Residual SD",
+    color = "R²"
+  )
+
+
+```
+
+```{r}
+# Vector of R2 per internal node, in node-number order
+# Internal nodes in 'ape' are numbered: Ntip+1 ... Ntip+Nnode
+Ntip  <- length(tree$tip.label)
+Nnode <- tree$Nnode
+internal_nodes <- (Ntip + 1):(Ntip + Nnode)
+
+# Match df_unc$R2 to this ordering
+r2_internal <- df_unc$R2[match(as.character(internal_nodes), df_unc$node)]
+
+# Handle NAs (if any)
+r2_internal_clean <- r2_internal
+r2_internal_clean[is.na(r2_internal_clean)] <- min(r2_internal_clean, na.rm = TRUE)
+
+# Scale R2 to [0,1]
+r2_scaled <- (r2_internal_clean - min(r2_internal_clean, na.rm = TRUE)) /
+             (max(r2_internal_clean, na.rm = TRUE) - min(r2_internal_clean, na.rm = TRUE))
+
+# Build colors with the same palette as ggplot (plasma, end=0.9)
+pal <- viridis(100, option = "plasma", end = 0.9)
+node_cols <- pal[ pmax(1, pmin(100, floor(r2_scaled * 99) + 1)) ]
+
+
+# Basic tree plot
+plot(tree, show.tip.label = TRUE,show.node.label = TRUE, cex = 0.7)
+
+# Add colored circles at internal nodes
+nodelabels(text = internal_nodes,
+  bg   = node_cols,
+  cex  = 1.2
+)
+```
+
+## Tree and traits simulation: OU Model + fix tree
+
+```{r}
+
+simulate_OU_DataBase <- function(tree,
+                                 sig2      = 0.7,
+                                 alpha     = 2,    # OU strength
+                                 theta     = 1,    # OU optimum
+                                 nTraitSim = 1000,
+                                 valFract  = 0.3) {
+  # tree: phylo object (assumed ultrametric for standard OU interpretation)
+  # sig2: diffusion rate
+  # alpha: strength of attraction to theta
+  # theta: optimum value
+  # nTraitSim: number of trait simulations (columns)
+  # valFract: fraction for validation set
+  
+  # phytools must be loaded: library(phytools)
+  
+  OU_DataBase <- list()
+  
+  # Basic tree info
+  OU_DataBase$tree  <- tree 
+  OU_DataBase$Ntip  <- length(tree$tip.label)
+  OU_DataBase$Nnode <- tree$Nnode
+  OU_DataBase$ids   <- as.character((OU_DataBase$Ntip + 1):
+                                    (OU_DataBase$Ntip + OU_DataBase$Nnode))
+  
+  # --- Simulate OU using fastBM ---
+  # fastBM will call simOU internally when alpha/theta are provided
+  # a = theta sets the root value at the optimum (you can change if you want)
+  OU_DataBase$OUtraits <- fastBM(
+    tree     = OU_DataBase$tree,
+    a        = theta,        # root state
+    mu       = 0,            # no trend in OU
+    sig2     = sig2,
+    internal = TRUE,
+    nsim     = nTraitSim,
+    alpha    = alpha,
+    theta    = theta
+  )
+  # fastBM returns a matrix: rows = tips+nodes, cols = simulations
+  
+  # Matrix of tip traits: sims x tips
+  OU_DataBase$traitTips <- t(OU_DataBase$OUtraits[1:OU_DataBase$Ntip, , drop = FALSE])
+  colnames(OU_DataBase$traitTips) <- OU_DataBase$tree$tip.label
+  
+  # Matrix of internal node traits: sims x internal nodes
+  OU_DataBase$traitNodes <- t(
+    OU_DataBase$OUtraits[
+      (OU_DataBase$Ntip + 1):(OU_DataBase$Ntip + OU_DataBase$Nnode),
+      , drop = FALSE
+    ]
+  )
+  colnames(OU_DataBase$traitNodes) <- OU_DataBase$ids
+  
+  # --- Train / validation split ---
+  n    <- nTraitSim
+  n_tr <- floor((1 - valFract) * n)
+  trainID <- sample(x = 1:n, size = n_tr, replace = FALSE)
+  
+  OU_DataBase$trainID <- trainID
+  OU_DataBase$valID   <- setdiff(1:nTraitSim, trainID)
+  
+  # Training set
+  OU_DataBase$train <- list()
+  OU_DataBase$train$X <- OU_DataBase$traitTips[trainID, , drop = FALSE]
+  OU_DataBase$train$Y <- OU_DataBase$traitNodes[trainID, , drop = FALSE]
+  
+  # Validation set
+  OU_DataBase$val <- list()
+  OU_DataBase$val$X <- OU_DataBase$traitTips[-trainID, , drop = FALSE]
+  OU_DataBase$val$Y <- OU_DataBase$traitNodes[-trainID, , drop = FALSE]
+  
+  return(OU_DataBase)
+}
+
+
+```
+
+1)  get the database for training and validation
+
+```{r}
+OU_DataBase <- simulate_OU_DataBase(tree = tree, sig2 = 0.7, alpha = 2, theta = 1, nTraitSim = 1000, valFract = 0.3)
+
+str(OU_DataBase)
+```
+
+# Multiresponse ridge regression
+
+Our dataset has 500 simulation of trait under BM model from only one topology. Now, I will train a ridge model, using multiresponse Gaussian model and using k fold cross-validation to measure the mean standard error and choose the best lambda.
+
+```{r}
+# glmnet supports multiresponse Gaussian when Y is a matrix
+
+ridged_CV_OU <- cv.glmnet(
+  x = OU_DataBase$train$X,
+  y = OU_DataBase$train$Y,
+  alpha = 0,
+    family = "mgaussian",
+    standardize = TRUE,
+    gamma = c(0, 0.25, 0.5, 0.75, 1),
+    type.measure = "mse",
+    nfolds = 10
+)
+
+
+
+# Mean Square Error in training ()
+ridged_CV_OU
+
+
+
+
+```
+
+3.  Validation: using the other 30% (The validation set) and the best lambda selected from the training data, I will predict the internal nodes.
+
+```{r}
+
+# Best lambda fro predictions
+lambda_opt <- ridged_CV_OU$lambda.min
+
+
+#Fit final model at lambda_opt 
+Nodeshat_val_OU <- predict(ridged_CV_OU, newx = OU_DataBase$val$X, s = lambda_opt)[,,1]  # 
+```
+
+4.  Test : Considering that we have the actual values, I want to see how good the prediction was by calculation the Mean Square Error and the R2 per node.
+
+```{r}
+
+# MSE
+mse_val <- mean((OU_DataBase$val$Y - Nodeshat_val_OU)^2)
+
+
+# extract the R2 per node
+ r2_vec <- function(Ytrue, Ypred) {
+    vapply(seq_len(ncol(Ytrue)), function(j){
+      y <- Ytrue[, j]; yp <- Ypred[, j]
+      1 - sum((y - yp)^2) / sum((y - mean(y))^2)
+    }, numeric(1))
+  }
+  
+
+
+
+  r2_val  <- r2_vec(Ytrue = OU_DataBase$val$Y, Ypred = Nodeshat_val_OU)
+
+  
+  
+  
+    cat("\n=== ONE RIDGE EXPERIMENT ===\n")
+  cat(sprintf("Tips: %d | Internals: %d | Sims: 500\n", OU_DataBase$Ntip, OU_DataBase$Nnode))
+  cat(sprintf("lambda*: %.4g | standardize=FALSE | folds=10\n",
+              lambda_opt))
+  cat(sprintf(" Test MSE: %.4f\n", mse_val))
+  cat(sprintf("Test R2 median: %.3f | IQR: %.3f / %.3f\n",
+              median(r2_val, na.rm=TRUE),
+              quantile(r2_val, .25, na.rm=TRUE),
+              quantile(r2_val, .75, na.rm=TRUE)))
+  
+ 
+
+```
+
+```{r}
+ r2_df <- data.frame(
+  node = colnames(Nodeshat_val_OU),
+  R2   = r2_val
+)
+
+ggplot(r2_df, aes(x = reorder(node, R2), y = R2)) +
+  geom_col(fill = "skyblue") +
+  coord_flip() +
+  theme_minimal(base_size = 12) +
+  labs(
+    title = "R² per Internal Node (Test Set)",
+    x = "Internal Node ID",
+    y = "R²"
+  )
+
+```
+
+```{r}
+# Predictions (your object)
+Yhat_val <- Nodeshat_val_OU                   # nsim_val × Nnode
+
+# Ground truth (adjust name if different)
+Yval <- OU_DataBase$val$Y                  # nsim_val × Nnode
+
+# quick sanity check
+stopifnot(all(dim(Yhat_val) == dim(Yval)),
+          all(colnames(Yhat_val) == colnames(Yval)))
+
+
+# long format
+pick_nodes <- colnames(Yval)               # or sample a subset
+df <- data.frame(
+  node = rep(pick_nodes, each = nrow(Yval)),
+  true = as.vector(as.matrix(Yval[, pick_nodes, drop = FALSE])),
+  pred = as.vector(as.matrix(Yhat_val[, pick_nodes, drop = FALSE]))
+)
+
+df$node_lab <- factor(df$node, levels = pick_nodes,
+                      labels = paste0(pick_nodes, "  (R²=",
+                                      sprintf("%.2f", r2_val), ")"))
+
+ggplot(df, aes(true, pred)) +
+  geom_point(alpha = 0.6) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, color = "gray40") +
+  facet_wrap(~ node_lab, scales = "free") +
+  theme_minimal(base_size = 12) +
+  labs(title = "Predicted vs True with per-node R² (validation)",
+       x = "True", y = "Predicted")
+
+
+```
+
+```{r}
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+
+# Assuming:
+#  - Yhat_val = predicted internal node values (Nodeshat_val_OU)
+#  - Yval     = true internal node values (OU_DataBase$val$Y)
+
+# Convert both to long format and tag their source
+df_true <- as.data.frame(Yval) %>%
+  mutate(sim = 1:n()) %>%
+  pivot_longer(-sim, names_to = "node", values_to = "value") %>%
+  mutate(type = "True")
+
+df_pred <- as.data.frame(Yhat_val) %>%
+  mutate(sim = 1:n()) %>%
+  pivot_longer(-sim, names_to = "node", values_to = "value") %>%
+  mutate(type = "Predicted")
+
+# Combine both
+df_all <- bind_rows(df_true, df_pred)
+```
+
+Check standard deviation on residual across the tree.
+
+```{r}
+
+# Predictions (your object)
+Yhat_te <- Nodeshat_val_OU                   # nsim_val × Nnode
+
+# Ground truth (adjust name if different)
+Yte <- OU_DataBase$val$Y 
+
+# Compute residuals and depth
+residuals_mat <- Yte - Yhat_te
+sd_emp <- apply(residuals_mat, 2, sd)
+
+depth_all <- tapply(nodeHeights(OU_DataBase$tree)[,2], OU_DataBase$tree$edge[,2], mean)
+Ntip <- length(OU_DataBase$tree$tip.label)
+internal_ids <- as.character((OU_DataBase$Ntip+1):(OU_DataBase$Ntip+OU_DataBase$tree$Nnode))
+depth_internal <- depth_all[internal_ids]
+
+df_unc <- data.frame(
+  node = internal_ids,
+  depth = as.numeric(depth_internal),
+  sd_emp = as.numeric(sd_emp[internal_ids]),
+  R2 = r2_df$R2[match(internal_ids, r2_df$node)]
+)
+
+
+
+ggplot(df_unc, aes(x = depth, y = sd_emp)) +
+  geom_point(aes(color = R2), size = 3, alpha = 0.8) +
+  geom_text(
+    aes(label = node),
+    size = 3,
+    nudge_y = 0.003,
+    show.legend = FALSE
+  ) +
+  scale_color_viridis_c(option = "plasma", end = 0.9) +
+  geom_smooth(method = "loess", se = TRUE, color = "black") +
+  theme_minimal(base_size = 12) +
+  labs(
+    title = "Uncertainty (Residual SD) vs Node Depth",
+    x = "Distance from Root",
+    y = "Residual SD",
+    color = "R²"
+  )
+
+
+```
+
+```{r}
+# Vector of R2 per internal node, in node-number order
+# Internal nodes in 'ape' are numbered: Ntip+1 ... Ntip+Nnode
+Ntip  <- length(tree$tip.label)
+Nnode <- tree$Nnode
+internal_nodes <- (Ntip + 1):(Ntip + Nnode)
+
+# Match df_unc$R2 to this ordering
+r2_internal <- df_unc$R2[match(as.character(internal_nodes), df_unc$node)]
+
+# Handle NAs (if any)
+r2_internal_clean <- r2_internal
+r2_internal_clean[is.na(r2_internal_clean)] <- min(r2_internal_clean, na.rm = TRUE)
+
+# Scale R2 to [0,1]
+r2_scaled <- (r2_internal_clean - min(r2_internal_clean, na.rm = TRUE)) /
+             (max(r2_internal_clean, na.rm = TRUE) - min(r2_internal_clean, na.rm = TRUE))
+
+# Build colors with the same palette as ggplot (plasma, end=0.9)
+pal <- viridis(100, option = "plasma", end = 0.9)
+node_cols <- pal[ pmax(1, pmin(100, floor(r2_scaled * 99) + 1)) ]
+
+
+# Basic tree plot
+plot(tree, show.tip.label = TRUE,show.node.label = TRUE, cex = 0.7)
+
+# Add colored circles at internal nodes
+nodelabels(text = internal_nodes,
+  bg   = node_cols,
+  cex  = 1.2
+)
+```
+
+# le's test the models using a diffrent topology
+
+using the trained model models above, I will test them using a new tree to predict the internal nodes.
+
+```{r}
+tree_test <- pbtree(b = 0.7, d = 0.3, n = 50, scale = 1)
+
+
+```
+
+Simulate the databases
+
+```{r}
+BM_DB_test    <- simulate_BM_DataBase(tree = tree_test, sig2 = 0.7, nTraitSim = 100, valFract = 0.3)
+BMmu_DB_test  <- simulate_BMmu_DataBase(tree = tree_test, sig2 = 0.7, mu = 0.5, nTraitSim = 100, valFract = 0.3)
+OU_DB_test   <- simulate_OU_DataBase(tree = tree_test, sig2 = 0.7, alpha = 2, theta = 1, nTraitSim = 100, valFract = 0.3)
+```
+
+Test the models
+
+```{r}
+mse <- function(Y, Yhat) mean((Y - Yhat)^2)
+
+r2_vec <- function(Ytrue, Ypred) {
+  vapply(seq_len(ncol(Ytrue)), function(j) {
+    y  <- Ytrue[, j]
+    yp <- Ypred[, j]
+    1 - sum((y - yp)^2) / sum((y - mean(y))^2)
+  }, numeric(1))
+}
+
+eval_cross_tree <- function(DB_test, model_cv, lambda_opt, label = "BM on new tree") {
+  # Use validation split from the test DB
+  Xte <- DB_test$val$X   # sims × tips
+  Yte <- DB_test$val$Y   # sims × internal nodes
+  
+  # Predict using model trained on the *original* tree
+  Yhat_te <- predict(model_cv, newx = Xte, s = lambda_opt)[,,1]
+  
+  mse_te  <- mse(Yte, Yhat_te)
+  r2_te   <- r2_vec(Yte, Yhat_te)
+  
+  cat("\nCross-topology / cross-process performance:", label, "\n")
+  cat(sprintf("Test MSE: %.4f\n", mse_te))
+  cat(sprintf("Test R² median: %.3f\n", median(r2_te, na.rm = TRUE)))
+  cat(sprintf("Test R² IQR: [%.3f, %.3f]\n",
+              quantile(r2_te, 0.25, na.rm = TRUE),
+              quantile(r2_te, 0.75, na.rm = TRUE)))
+  
+  invisible(list(MSE = mse_te, R2 = r2_te))
+}
+
+```
+
+Final test
+
+```{r}
+res_BM_newtree   <- eval_cross_tree(BM_DB_test,   ridged_CV_BM, lambda_opt, label = "BM (new tree)")
+res_BMmu_newtree <- eval_cross_tree(BMmu_DB_test, ridged_CV_BMmu, lambda_opt, label = "BM+μ (new tree)")
+res_OU_newtree   <- eval_cross_tree(OU_DB_test,   ridged_CV_OU, lambda_opt, label = "OU (new tree)")
+
+```
+
+### I need to simulate under diffrent topologies, many simulations per tree. Or check if a pretrained model witl BM could predict dataset under BMmu or OU
+
+Prediction: TRUE “lost predictive power due to unknown covariance / topology / process and increse the model complexity”
+
+# Let's do the same execise using multilayer perceptron (Neural Network)
+
+Using the same tree, we used in the beginning
+
+```{r}
+library(torch)
+
+# Metrics
+mse <- function(Y, Yhat) mean((Y - Yhat)^2)
+
+r2_vec <- function(Ytrue, Ypred) {
+  vapply(seq_len(ncol(Ytrue)), function(j) {
+    y  <- Ytrue[, j]
+    yp <- Ypred[, j]
+    1 - sum((y - yp)^2) / sum((y - mean(y))^2)
+  }, numeric(1))
+}
+
+device <- if (cuda_is_available()) torch_device("cuda") else torch_device("cpu")
+cat("Using device:", device$type, "\n")
+
+```
+
+```{r}
+# Original BM data on the original tree
+Xtr <- BM_DataBase$train$X   # sims × tips
+Ytr <- BM_DataBase$train$Y   # sims × nodes
+Xval <- BM_DataBase$val$X
+Yval <- BM_DataBase$val$Y
+
+# Standardize using training stats
+X_mean <- colMeans(Xtr)
+X_sd   <- apply(Xtr, 2, sd)
+X_sd[X_sd == 0] <- 1
+
+Y_mean <- colMeans(Ytr)
+Y_sd   <- apply(Ytr, 2, sd)
+Y_sd[Y_sd == 0] <- 1
+
+scale_X <- function(X) sweep(sweep(X, 2, X_mean, "-"), 2, X_sd, "/")
+scale_Y <- function(Y) sweep(sweep(Y, 2, Y_mean, "-"), 2, Y_sd, "/")
+unscale_Y <- function(Ystd) sweep(sweep(Ystd, 2, Y_sd, "*"), 2, Y_mean, "+")
+
+Xtr_s <- scale_X(Xtr)
+Ytr_s <- scale_Y(Ytr)
+Xval_s <- scale_X(Xval)
+Yval_s <- scale_Y(Yval)
+
+# Torch tensors
+Xtr_t  <- torch_tensor(Xtr_s, dtype = torch_float(), device = device)
+Ytr_t  <- torch_tensor(Ytr_s, dtype = torch_float(), device = device)
+Xval_t <- torch_tensor(Xval_s, dtype = torch_float(), device = device)
+Yval_t <- torch_tensor(Yval_s, dtype = torch_float(), device = device)
+
+input_dim  <- ncol(Xtr)
+output_dim <- ncol(Ytr)
+
+```
+
+Denine MLP
+
+```{r}
+MLP <- nn_module(
+  "MLP_ASR",
+  initialize = function(input_dim, hidden_dim, output_dim, dropout = 0.0) {
+    self$net <- nn_sequential(
+      nn_linear(input_dim, hidden_dim),
+      nn_relu(),
+      nn_dropout(dropout),
+      nn_linear(hidden_dim, hidden_dim),
+      nn_relu(),
+      nn_dropout(dropout),
+      nn_linear(hidden_dim, output_dim)
+    )
+  },
+  forward = function(x) {
+    self$net(x)
+  }
+)
+
+mlp <- MLP(input_dim, hidden_dim = 64, output_dim, dropout = 0.0)
+mlp <- mlp$to(device = device)
+opt <- optim_adam(mlp$parameters, lr = 1e-3, weight_decay = 1e-4)
+loss_fn <- nn_mse_loss()
+
+```
+
+Train the MLP on BM (original tree)
+
+```{r}
+set.seed(999)
+
+n_epochs   <- 4000
+batch_size <- 32
+best_val   <- Inf
+best_state <- NULL
+
+n_tr <- nrow(Xtr)
+indices <- 1:n_tr
+
+for (epoch in 1:n_epochs) {
+  mlp$train()
+  idx_shuf <- sample(indices)
+  
+  for (start in seq(1, n_tr, by = batch_size)) {
+    end <- min(start + batch_size - 1, n_tr)
+    batch_idx <- idx_shuf[start:end]
+    
+    xb <- Xtr_t[batch_idx, ]
+    yb <- Ytr_t[batch_idx, ]
+    
+    opt$zero_grad()
+    yhat <- mlp(xb)
+    loss <- loss_fn(yhat, yb)
+    loss$backward()
+    opt$step()
+  }
+  
+  # Validation
+  mlp$eval()
+  with_no_grad({
+    yval_hat <- mlp(Xval_t)
+    val_loss <- as.numeric(loss_fn(yval_hat, Yval_t)$item())
+  })
+  
+   if (epoch %% 100 == 0) {
+     cat(sprintf("Epoch %3d | val MSE (standardized): %.4f\n", epoch, val_loss))
+   }
+  
+  if (val_loss < best_val) {
+    best_val <- val_loss
+    best_state <- mlp$state_dict()
+  }
+}
+
+if (!is.null(best_state)) {
+  mlp$load_state_dict(best_state)
+  cat("Loaded best MLP state (min val loss).\n")
+}
+
+```
+
+gather the results
+
+```{r}
+eval_cross_tree_mlp <- function(DB_test, mlp, X_mean, X_sd, Y_mean, Y_sd, label = "MLP") {
+  # Use validation split from DB_test (like you did for ridge)
+  Xte <- DB_test$val$X
+  Yte <- DB_test$val$Y
+  
+  # Standardize X with original BM training stats
+  Xte_s <- sweep(sweep(Xte, 2, X_mean, "-"), 2, X_sd, "/")
+  Xte_t <- torch_tensor(Xte_s, dtype = torch_float(), device = device)
+  
+  # Predict in standardized space, then unscale Y
+  mlp$eval()
+  with_no_grad({
+    Yhat_std_t <- mlp(Xte_t)
+  })
+  Yhat_std <- as.matrix(Yhat_std_t$to(device = torch_device("cpu")))
+  Yhat <- sweep(sweep(Yhat_std, 2, Y_sd, "*"), 2, Y_mean, "+")
+  
+  # Metrics compared to true Y (original scale)
+  mse_te <- mse(Yte, Yhat)
+  r2_te  <- r2_vec(Yte, Yhat)
+  
+  cat("\n=== Cross-topology / cross-process performance (MLP):", label, "===\n")
+  cat(sprintf("Test MSE: %.4f\n", mse_te))
+  cat(sprintf("Test R² median: %.3f\n", median(r2_te, na.rm = TRUE)))
+  cat(sprintf("Test R² IQR: [%.3f, %.3f]\n",
+              quantile(r2_te, 0.25, na.rm = TRUE),
+              quantile(r2_te, 0.75, na.rm = TRUE)))
+  
+  invisible(list(MSE = mse_te, R2 = r2_te))
+}
+
+```
+
+Run test under validation data set (same tree)
+
+```{r}
+res_mlp_BM_tree   <- eval_cross_tree_mlp(BM_DataBase,   mlp, X_mean, X_sd, Y_mean, Y_sd,
+                                            label = "BM-trained MLP → BM (new tree)")
+res_mlp_BMmu_tree <- eval_cross_tree_mlp(BMmu_DataBase, mlp, X_mean, X_sd, Y_mean, Y_sd,
+                                            label = "BM-trained MLP → BM+mu (new tree)")
+res_mlp_OU_tree   <- eval_cross_tree_mlp(OU_DataBase,   mlp, X_mean, X_sd, Y_mean, Y_sd,
+                                            label = "BM-trained MLP → OU (new tree)")
+
+```
+
+Run test using tree_test
+
+```{r}
+res_mlp_BM_newtree   <- eval_cross_tree_mlp(BM_DB_test,   mlp, X_mean, X_sd, Y_mean, Y_sd,
+                                            label = "BM-trained MLP → BM (new tree)")
+res_mlp_BMmu_newtree <- eval_cross_tree_mlp(BMmu_DB_test, mlp, X_mean, X_sd, Y_mean, Y_sd,
+                                            label = "BM-trained MLP → BM+mu (new tree)")
+res_mlp_OU_newtree   <- eval_cross_tree_mlp(OU_DB_test,   mlp, X_mean, X_sd, Y_mean, Y_sd,
+                                            label = "BM-trained MLP → OU (new tree)")
+
+```
+
+# Let's introduce the tree
+
+Start building a GNN
+
+```{r}
+
+
+build_static_graph_from_tree <- function(tree) {
+  Ntip  <- length(tree$tip.label)
+  Nnode <- tree$Nnode
+  N     <- Ntip + Nnode
+  
+  edges_pc <- tree$edge          # parent, child (node indices 1..N)
+  parents  <- edges_pc[,1]
+  children <- edges_pc[,2]
+  bl       <- tree$edge.length
+  
+  # undirected edges with branch-length weights
+  edge_u <- rbind(parents, children)
+  edge_d <- rbind(children, parents)
+  edge_index <- cbind(edge_u, edge_d)  # (2, 2E)
+  edge_w     <- c(bl, bl)              # length 2E
+  
+  edge_index_t <- torch_tensor(edge_index, dtype = torch_long())
+  edge_w_t     <- torch_tensor(edge_w,     dtype = torch_float())
+  
+  # depth from root
+  root <- setdiff(unique(parents), unique(children))
+  root <- as.integer(root[1])
+  
+  depth <- rep(0, N)
+  g_children <- split(children, parents)
+  g_bl       <- split(bl, parents)
+  stack <- list(root)
+  while (length(stack) > 0) {
+    p <- stack[[1]]; stack <- stack[-1]
+    kidz <- g_children[[as.character(p)]]
+    if (!is.null(kidz)) {
+      for (k in seq_along(kidz)) {
+        ch <- kidz[k]
+        dlen <- g_bl[[as.character(p)]][k]
+        depth[ch] <- depth[p] + dlen
+        stack <- append(stack, ch)
+      }
+    }
+  }
+  if (max(depth) > 0) depth <- depth / max(depth)
+  
+  # tip mask
+  mask_tip_logical <- (1:N) <= Ntip
+  mask_tip <- torch_tensor(as.integer(mask_tip_logical), dtype = torch_bool())
+  
+  list(
+    edge_index = edge_index_t$contiguous(),
+    edge_weight = edge_w_t$contiguous(),
+    depth = depth,
+    mask_tip = mask_tip,
+    Ntip = Ntip,
+    N = N
+  )
+}
+
+build_graph_dataset_from_DB <- function(DB, split = c("train", "val")) {
+  split <- match.arg(split)
+  static <- build_static_graph_from_tree(DB$tree)
+  
+  if (split == "train") {
+    X <- DB$train$X
+    Y <- DB$train$Y
+  } else {
+    X <- DB$val$X
+    Y <- DB$val$Y
+  }
+  
+  n_sims <- nrow(X)
+  Ntip   <- static$Ntip
+  N      <- static$N
+  
+  dataset <- vector("list", n_sims)
+  for (i in seq_len(n_sims)) {
+    tip_vals   <- as.numeric(X[i, ])          # length Ntip
+    node_vals  <- as.numeric(Y[i, ])          # length Nnode
+    y_all      <- c(tip_vals, node_vals)      # length N
+    
+    obs_vec <- y_all
+    obs_vec[(Ntip+1):N] <- 0                  # hide internal node values in features
+    
+    feat <- torch_stack(list(
+      torch_tensor(obs_vec, dtype = torch_float()),
+      torch_tensor(as.numeric(static$mask_tip$to(dtype = torch_float())), dtype = torch_float()),
+      torch_tensor(static$depth, dtype = torch_float())
+    ), dim = 2)  # (N, 3)
+    
+    target <- torch_tensor(y_all, dtype = torch_float())$unsqueeze(2)  # (N,1)
+    mask_tip      <- static$mask_tip
+    mask_internal <- mask_tip$logical_not()
+    
+    dataset[[i]] <- list(
+      edges        = static$edge_index,
+      edge_weight  = static$edge_weight,
+      feat         = feat$contiguous(),
+      target       = target$contiguous(),
+      mask_tip     = mask_tip,
+      mask_internal = mask_internal
+    )
+  }
+  dataset
+}
+
+```
+
+GNN definition (GraphConv + branch-length weights)
+
+```{r}
+
+library(torch)
+
+GraphConv <- nn_module(
+  "GraphConv",
+  initialize = function(in_dim, out_dim) {
+    self$lin_self <- nn_linear(in_dim, out_dim)
+    self$lin_msg  <- nn_linear(in_dim, out_dim)
+    self$act      <- nn_relu()
+  },
+  forward = function(x, edge_index, edge_weight = NULL) {
+    src <- edge_index[1, ]$to(dtype = torch_long())
+    dst <- edge_index[2, ]$to(dtype = torch_long())
+    
+    msgs <- self$lin_msg(x[src, ])   # (E, out_dim)
+    if (!is.null(edge_weight)) {
+      w <- edge_weight$unsqueeze(2)  # (E, 1)
+      msgs <- msgs * w
+    }
+    
+    out <- self$lin_self(x)
+    out$index_add_(dim = 1, index = dst, source = msgs)
+    self$act(out)
+  }
+)
+
+GNNSmall <- nn_module(
+  "GNNSmall",
+  initialize = function(in_dim = 3, hidden = 64) {
+    self$g1 <- GraphConv(in_dim, hidden)
+    self$g2 <- GraphConv(hidden, hidden)
+    self$head <- nn_sequential(
+      nn_linear(hidden, hidden),
+      nn_relu(),
+      nn_linear(hidden, 1)
+    )
+  },
+  forward = function(x, edge_index, edge_weight = NULL) {
+    h1 <- self$g1(x, edge_index, edge_weight)
+    h2 <- self$g2(h1, edge_index, edge_weight)
+    h  <- h1 + h2                     # residual
+    self$head(h)                      # (N, 1)
+  }
+)
+
+```
+
+Train the GNN on BM_DataBase (original tree, BM)
+
+```{r}
+device <- if (cuda_is_available()) torch_device("cuda") else torch_device("cpu")
+cat("Using device:", device$type, "\n")
+
+# Build graph datasets
+GNN_BM_train <- build_graph_dataset_from_DB(BM_DataBase, split = "train")
+GNN_BM_val   <- build_graph_dataset_from_DB(BM_DataBase, split = "val")
+
+get_batch_gnn <- function(dataset, batch_size = 8) {
+  # For same tree, we can just pick one graph per batch
+  idx <- sample(seq_along(dataset), size = min(batch_size, length(dataset)))
+  dataset[idx]
+}
+
+# Collate multiple graphs into one disconnected graph
+collate_graphs <- function(graph_list) {
+  Nlist   <- sapply(graph_list, function(g) g$feat$size()[1])
+  offsets <- c(0, cumsum(Nlist))[1:length(Nlist)]
+  
+  edges_cat <- NULL
+  ew_cat    <- NULL
+  feat_cat  <- NULL
+  target_cat <- NULL
+  mask_int_cat <- NULL
+  
+  for (i in seq_along(graph_list)) {
+    g  <- graph_list[[i]]
+    off <- as.integer(offsets[i])
+    e   <- g$edges$add(off)
+    ew  <- g$edge_weight
+    edges_cat   <- if (is.null(edges_cat)) e   else torch_cat(list(edges_cat, e), dim = 2)
+    ew_cat      <- if (is.null(ew_cat))    ew  else torch_cat(list(ew_cat, ew), dim = 1)
+    feat_cat    <- if (is.null(feat_cat))  g$feat  else torch_cat(list(feat_cat, g$feat), dim = 1)
+    target_cat  <- if (is.null(target_cat)) g$target else torch_cat(list(target_cat, g$target), dim = 1)
+    mask_int_cat <- if (is.null(mask_int_cat)) g$mask_internal else torch_cat(list(mask_int_cat, g$mask_internal), dim = 1)
+  }
+  list(
+    edges = edges_cat$contiguous(),
+    edge_weight = ew_cat$contiguous(),
+    feat = feat_cat$contiguous(),
+    target = target_cat$contiguous(),
+    mask_internal = mask_int_cat
+  )
+}
+
+# Define model & optimizer
+net_BM <- GNNSmall(in_dim = 3, hidden = 64)$to(device = device)
+opt <- optim_adam(net_BM$parameters, lr = 1e-3, weight_decay = 1e-4)
+mse_loss <- nn_mse_loss()
+
+train_steps   <- 4000
+batch_size    <- 32
+report_every  <- 100
+best_val      <- Inf
+best_state    <- NULL
+
+for (step in 1:train_steps) {
+  net_BM$train()
+  batch_graphs <- get_batch_gnn(GNN_BM_train, batch_size)
+  b <- collate_graphs(batch_graphs)
+  
+  edges <- b$edges$to(dtype = torch_long(), device = device)
+  ew    <- b$edge_weight$to(device = device)
+  feat  <- b$feat$to(device = device)
+  target <- b$target$to(device = device)
+  mask_i <- b$mask_internal$to(device = device)
+  
+  opt$zero_grad()
+  pred <- net_BM(feat, edges, ew)
+  li   <- mse_loss(pred[mask_i, , drop = FALSE], target[mask_i, , drop = FALSE])
+  loss <- li
+  loss$backward()
+  opt$step()
+  
+  if (step %% report_every == 0) {
+    # validation
+    net_BM$eval()
+    with_no_grad({
+      bval <- collate_graphs(GNN_BM_val)
+      edges_v <- bval$edges$to(dtype = torch_long(), device = device)
+      ew_v    <- bval$edge_weight$to(device = device)
+      feat_v  <- bval$feat$to(device = device)
+      target_v <- bval$target$to(device = device)
+      mask_i_v <- bval$mask_internal$to(device = device)
+      
+      pred_v <- net_BM(feat_v, edges_v, ew_v)
+      vli    <- mse_loss(pred_v[mask_i_v, , drop = FALSE], target_v[mask_i_v, , drop = FALSE])
+      val_mse <- as.numeric(vli$item())
+    })
+    cat(sprintf("Step %4d | train=%.4f | val_int_MSE=%.4f\n",
+                step, as.numeric(loss$item()), val_mse))
+    if (val_mse < best_val) {
+      best_val <- val_mse
+      best_state <- net_BM$state_dict()
+    }
+  }
+}
+
+if (!is.null(best_state)) {
+  net_BM$load_state_dict(best_state)
+  cat("Loaded best GNN state (min val MSE).\n")
+}
+
+```
+
+Train the GNN on BMmu_DataBase (original tree, BM)
+
+```{r}
+device <- if (cuda_is_available()) torch_device("cuda") else torch_device("cpu")
+cat("Using device:", device$type, "\n")
+
+# Build graph datasets
+GNN_BMmu_train <- build_graph_dataset_from_DB(BMmu_DataBase, split = "train")
+GNN_BMmu_val   <- build_graph_dataset_from_DB(BMmu_DataBase, split = "val")
+
+get_batch_gnn <- function(dataset, batch_size = 8) {
+  # For same tree, we can just pick one graph per batch
+  idx <- sample(seq_along(dataset), size = min(batch_size, length(dataset)))
+  dataset[idx]
+}
+
+# Collate multiple graphs into one disconnected graph
+collate_graphs <- function(graph_list) {
+  Nlist   <- sapply(graph_list, function(g) g$feat$size()[1])
+  offsets <- c(0, cumsum(Nlist))[1:length(Nlist)]
+  
+  edges_cat <- NULL
+  ew_cat    <- NULL
+  feat_cat  <- NULL
+  target_cat <- NULL
+  mask_int_cat <- NULL
+  
+  for (i in seq_along(graph_list)) {
+    g  <- graph_list[[i]]
+    off <- as.integer(offsets[i])
+    e   <- g$edges$add(off)
+    ew  <- g$edge_weight
+    edges_cat   <- if (is.null(edges_cat)) e   else torch_cat(list(edges_cat, e), dim = 2)
+    ew_cat      <- if (is.null(ew_cat))    ew  else torch_cat(list(ew_cat, ew), dim = 1)
+    feat_cat    <- if (is.null(feat_cat))  g$feat  else torch_cat(list(feat_cat, g$feat), dim = 1)
+    target_cat  <- if (is.null(target_cat)) g$target else torch_cat(list(target_cat, g$target), dim = 1)
+    mask_int_cat <- if (is.null(mask_int_cat)) g$mask_internal else torch_cat(list(mask_int_cat, g$mask_internal), dim = 1)
+  }
+  list(
+    edges = edges_cat$contiguous(),
+    edge_weight = ew_cat$contiguous(),
+    feat = feat_cat$contiguous(),
+    target = target_cat$contiguous(),
+    mask_internal = mask_int_cat
+  )
+}
+
+# Define model & optimizer
+net_BMmu <- GNNSmall(in_dim = 3, hidden = 64)$to(device = device)
+opt <- optim_adam(net_BMmu$parameters, lr = 1e-3, weight_decay = 1e-4)
+mse_loss <- nn_mse_loss()
+
+train_steps   <- 4000
+batch_size    <- 8
+report_every  <- 100
+best_val      <- Inf
+best_state    <- NULL
+
+for (step in 1:train_steps) {
+  net_BMmu$train()
+  batch_graphs <- get_batch_gnn(GNN_BMmu_train, batch_size)
+  b <- collate_graphs(batch_graphs)
+  
+  edges <- b$edges$to(dtype = torch_long(), device = device)
+  ew    <- b$edge_weight$to(device = device)
+  feat  <- b$feat$to(device = device)
+  target <- b$target$to(device = device)
+  mask_i <- b$mask_internal$to(device = device)
+  
+  opt$zero_grad()
+  pred <- net_BMmu(feat, edges, ew)
+  li   <- mse_loss(pred[mask_i, , drop = FALSE], target[mask_i, , drop = FALSE])
+  loss <- li
+  loss$backward()
+  opt$step()
+  
+  if (step %% report_every == 0) {
+    # validation
+    net_BMmu$eval()
+    with_no_grad({
+      bval <- collate_graphs(GNN_BMmu_val)
+      edges_v <- bval$edges$to(dtype = torch_long(), device = device)
+      ew_v    <- bval$edge_weight$to(device = device)
+      feat_v  <- bval$feat$to(device = device)
+      target_v <- bval$target$to(device = device)
+      mask_i_v <- bval$mask_internal$to(device = device)
+      
+      pred_v <- net_BMmu(feat_v, edges_v, ew_v)
+      vli    <- mse_loss(pred_v[mask_i_v, , drop = FALSE], target_v[mask_i_v, , drop = FALSE])
+      val_mse <- as.numeric(vli$item())
+    })
+    cat(sprintf("Step %4d | train=%.4f | val_int_MSE=%.4f\n",
+                step, as.numeric(loss$item()), val_mse))
+    if (val_mse < best_val) {
+      best_val <- val_mse
+      best_state <- net_BMmu$state_dict()
+    }
+  }
+}
+
+if (!is.null(best_state)) {
+  net_BMmu$load_state_dict(best_state)
+  cat("Loaded best GNN state (min val MSE).\n")
+}
+
+```
+
+Train the GNN on OU_DataBase (original tree, BM)
+
+```{r}
+device <- if (cuda_is_available()) torch_device("cuda") else torch_device("cpu")
+cat("Using device:", device$type, "\n")
+
+# Build graph datasets
+GNN_OU_train <- build_graph_dataset_from_DB(OU_DataBase, split = "train")
+GNN_OU_val   <- build_graph_dataset_from_DB(OU_DataBase, split = "val")
+
+get_batch_gnn <- function(dataset, batch_size = 8) {
+  # For same tree, we can just pick one graph per batch
+  idx <- sample(seq_along(dataset), size = min(batch_size, length(dataset)))
+  dataset[idx]
+}
+
+# Collate multiple graphs into one disconnected graph
+collate_graphs <- function(graph_list) {
+  Nlist   <- sapply(graph_list, function(g) g$feat$size()[1])
+  offsets <- c(0, cumsum(Nlist))[1:length(Nlist)]
+  
+  edges_cat <- NULL
+  ew_cat    <- NULL
+  feat_cat  <- NULL
+  target_cat <- NULL
+  mask_int_cat <- NULL
+  
+  for (i in seq_along(graph_list)) {
+    g  <- graph_list[[i]]
+    off <- as.integer(offsets[i])
+    e   <- g$edges$add(off)
+    ew  <- g$edge_weight
+    edges_cat   <- if (is.null(edges_cat)) e   else torch_cat(list(edges_cat, e), dim = 2)
+    ew_cat      <- if (is.null(ew_cat))    ew  else torch_cat(list(ew_cat, ew), dim = 1)
+    feat_cat    <- if (is.null(feat_cat))  g$feat  else torch_cat(list(feat_cat, g$feat), dim = 1)
+    target_cat  <- if (is.null(target_cat)) g$target else torch_cat(list(target_cat, g$target), dim = 1)
+    mask_int_cat <- if (is.null(mask_int_cat)) g$mask_internal else torch_cat(list(mask_int_cat, g$mask_internal), dim = 1)
+  }
+  list(
+    edges = edges_cat$contiguous(),
+    edge_weight = ew_cat$contiguous(),
+    feat = feat_cat$contiguous(),
+    target = target_cat$contiguous(),
+    mask_internal = mask_int_cat
+  )
+}
+
+# Define model & optimizer
+net_OU <- GNNSmall(in_dim = 3, hidden = 64)$to(device = device)
+opt <- optim_adam(net_OU$parameters, lr = 1e-3, weight_decay = 1e-4)
+mse_loss <- nn_mse_loss()
+
+train_steps   <- 4000
+batch_size    <- 8
+report_every  <- 100
+best_val      <- Inf
+best_state    <- NULL
+
+for (step in 1:train_steps) {
+  net_OU$train()
+  batch_graphs <- get_batch_gnn(GNN_OU_train, batch_size)
+  b <- collate_graphs(batch_graphs)
+  
+  edges <- b$edges$to(dtype = torch_long(), device = device)
+  ew    <- b$edge_weight$to(device = device)
+  feat  <- b$feat$to(device = device)
+  target <- b$target$to(device = device)
+  mask_i <- b$mask_internal$to(device = device)
+  
+  opt$zero_grad()
+  pred <- net_OU(feat, edges, ew)
+  li   <- mse_loss(pred[mask_i, , drop = FALSE], target[mask_i, , drop = FALSE])
+  loss <- li
+  loss$backward()
+  opt$step()
+  
+  if (step %% report_every == 0) {
+    # validation
+    net_OU$eval()
+    with_no_grad({
+      bval <- collate_graphs(GNN_OU_val)
+      edges_v <- bval$edges$to(dtype = torch_long(), device = device)
+      ew_v    <- bval$edge_weight$to(device = device)
+      feat_v  <- bval$feat$to(device = device)
+      target_v <- bval$target$to(device = device)
+      mask_i_v <- bval$mask_internal$to(device = device)
+      
+      pred_v <- net_OU(feat_v, edges_v, ew_v)
+      vli    <- mse_loss(pred_v[mask_i_v, , drop = FALSE], target_v[mask_i_v, , drop = FALSE])
+      val_mse <- as.numeric(vli$item())
+    })
+    cat(sprintf("Step %4d | train=%.4f | val_int_MSE=%.4f\n",
+                step, as.numeric(loss$item()), val_mse))
+    if (val_mse < best_val) {
+      best_val <- val_mse
+      best_state <- net_OU$state_dict()
+    }
+  }
+}
+
+if (!is.null(best_state)) {
+  net_OU$load_state_dict(best_state)
+  cat("Loaded best GNN state (min val MSE).\n")
+}
+
+```
+
+Test every model
+
+```{r}
+compute_metrics_gnn_DB <- function(DB_test, net, label = "GNN") {
+  dataset_val <- build_graph_dataset_from_DB(DB_test, split = "val")
+  net$eval()
+  
+  preds <- c()
+  trues <- c()
+  
+  with_no_grad({
+    for (g in dataset_val) {
+      edges  <- g$edges$to(dtype = torch_long(), device = device)
+      ew     <- g$edge_weight$to(device = device)
+      feat   <- g$feat$to(device = device)
+      target <- g$target$to(device = device)
+      mask_i <- g$mask_internal
+      
+      phat <- net(feat, edges, ew)$cpu()$squeeze()
+      tvec <- target$cpu()$squeeze()
+      ints <- as_array(mask_i)
+      
+      preds <- c(preds, as.numeric(phat[ints]))
+      trues <- c(trues, as.numeric(tvec[ints]))
+    }
+  })
+  
+  mse_all <- mean((trues - preds)^2)
+  r2_all  <- 1 - sum((trues - preds)^2) / sum((trues - mean(trues))^2)
+  
+  cat("\n=== GNN cross-topology / cross-process:", label, "===\n")
+  cat(sprintf("Internal-node MSE: %.4f | AGG_R²: %.3f\n", mse_all, r2_all))
+  
+  invisible(list(MSE = mse_all, R2 = r2_all))
+}
+
+
+
+```
+
+Validation using validation set (fixed tree)
+
+```{r}
+res_gnn_BM_newtree   <- compute_metrics_gnn_DB(BM_DataBase,   net_BM, label = "BM-trained GNN → BM (fixed tree)")
+res_gnn_BMmu_newtree <- compute_metrics_gnn_DB(BMmu_DataBase, net_BMmu, label = "BMmu-trained GNN → BM+mu (fixd tree)")
+res_gnn_OU_newtree   <- compute_metrics_gnn_DB(OU_DataBase,   net_OU, label = "OU-trained GNN → OU (fixed tree)")
+```
+
+Test using validation set (tree test)
+
+```{r}
+res_gnn_BM_newtree   <- compute_metrics_gnn_DB(BM_DB_test,   net_BM, label = "BM-trained GNN → BM (new tree)")
+res_gnn_BMmu_newtree <- compute_metrics_gnn_DB(BMmu_DB_test, net_BMmu, label = "BMmu-trained GNN → BM+mu (new tree)")
+res_gnn_OU_newtree   <- compute_metrics_gnn_DB(OU_DB_test,   net_OU, label = "OU-trained GNN → OU (new tree)")
+```
+
+Plot: aggregated R² for matrix predictions
+
+```{r}
+agg_r2_mat <- function(Ytrue, Yhat) {
+  y  <- as.numeric(Ytrue)
+  yp <- as.numeric(Yhat)
+  1 - sum((y - yp)^2) / sum((y - mean(y))^2)
+}
+
+```
+
+## Ridge vs MLP vs GNN
+
+Cross-tree vs same-tree × BM / BM+μ / OU
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+## ---- Ridge: same-tree & new-tree ----
+
+eval_ridge_agg <- function(DB, cvfit, lambda, process, topology, label = "Ridge") {
+  X <- DB$val$X
+  Y <- DB$val$Y
+  Yhat <- predict(cvfit, newx = X, s = lambda)[,,1]
+  tibble(
+    model    = label,
+    process  = process,
+    topology = topology,
+    MSE      = mean((Y - Yhat)^2),
+    AGG_R2   = agg_r2_mat(Y, Yhat)
+  )
+}
+
+# same-tree
+ridge_BM_same   <- eval_ridge_agg(BM_DataBase,   ridged_CV_BM,   ridged_CV_BM$lambda.min,   "BM",   "same-tree")
+ridge_BMmu_same <- eval_ridge_agg(BMmu_DataBase, ridged_CV_BMmu, ridged_CV_BMmu$lambda.min, "BM+μ", "same-tree")
+ridge_OU_same   <- eval_ridge_agg(OU_DataBase,   ridged_CV_OU,   ridged_CV_OU$lambda.min,   "OU",   "same-tree")
+
+# new-tree
+ridge_BM_new   <- eval_ridge_agg(BM_DB_test,   ridged_CV_BM,   ridged_CV_BM$lambda.min,   "BM",   "new-tree")
+ridge_BMmu_new <- eval_ridge_agg(BMmu_DB_test, ridged_CV_BMmu, ridged_CV_BMmu$lambda.min, "BM+μ", "new-tree")
+ridge_OU_new   <- eval_ridge_agg(OU_DB_test,   ridged_CV_OU,   ridged_CV_OU$lambda.min,   "OU",   "new-tree")
+
+
+## ---- MLP: same-tree & new-tree ----
+
+eval_mlp_agg <- function(DB, mlp, X_mean, X_sd, Y_mean, Y_sd, process, topology, label = "MLP") {
+  X <- DB$val$X
+  Y <- DB$val$Y
+  # scale with BM training stats
+  Xs <- sweep(sweep(X, 2, X_mean, "-"), 2, X_sd, "/")
+  X_t <- torch_tensor(Xs, dtype = torch_float(), device = device)
+  mlp$eval()
+  with_no_grad({
+    Yhat_std_t <- mlp(X_t)
+  })
+  Yhat_std <- as.matrix(Yhat_std_t$to(device = torch_device("cpu")))
+  Yhat <- sweep(sweep(Yhat_std, 2, Y_sd, "*"), 2, Y_mean, "+")
+  tibble(
+    model    = label,
+    process  = process,
+    topology = topology,
+    MSE      = mean((Y - Yhat)^2),
+    AGG_R2   = agg_r2_mat(Y, Yhat)
+  )
+}
+
+# same-tree
+mlp_BM_same   <- eval_mlp_agg(BM_DataBase,   mlp, X_mean, X_sd, Y_mean, Y_sd, "BM",   "same-tree")
+mlp_BMmu_same <- eval_mlp_agg(BMmu_DataBase, mlp, X_mean, X_sd, Y_mean, Y_sd, "BM+μ", "same-tree")
+mlp_OU_same   <- eval_mlp_agg(OU_DataBase,   mlp, X_mean, X_sd, Y_mean, Y_sd, "OU",   "same-tree")
+
+# new-tree
+mlp_BM_new   <- eval_mlp_agg(BM_DB_test,   mlp, X_mean, X_sd, Y_mean, Y_sd, "BM",   "new-tree")
+mlp_BMmu_new <- eval_mlp_agg(BMmu_DB_test, mlp, X_mean, X_sd, Y_mean, Y_sd, "BM+μ", "new-tree")
+mlp_OU_new   <- eval_mlp_agg(OU_DB_test,   mlp, X_mean, X_sd, Y_mean, Y_sd, "OU",   "new-tree")
+
+
+## ---- GNN: same-tree & new-tree ----
+# (compute_metrics_gnn_DB already returns list(MSE, R2) where R2 = AGG_R²)
+
+eval_gnn_agg <- function(DB, net, process, topology, label = "GNN") {
+  res <- compute_metrics_gnn_DB(DB, net, label = paste(label, process, topology))
+  tibble(
+    model    = label,
+    process  = process,
+    topology = topology,
+    MSE      = res$MSE,
+    AGG_R2   = res$R2
+  )
+}
+
+# same-tree
+gnn_BM_same   <- eval_gnn_agg(BM_DataBase,   net_BM,   "BM",   "same-tree")
+gnn_BMmu_same <- eval_gnn_agg(BMmu_DataBase, net_BMmu, "BM+μ", "same-tree")
+gnn_OU_same   <- eval_gnn_agg(OU_DataBase,   net_OU,   "OU",   "same-tree")
+
+# new-tree
+gnn_BM_new   <- eval_gnn_agg(BM_DB_test,   net_BM,   "BM",   "new-tree")
+gnn_BMmu_new <- eval_gnn_agg(BMmu_DB_test, net_BMmu, "BM+μ", "new-tree")
+gnn_OU_new   <- eval_gnn_agg(OU_DB_test,   net_OU,   "OU",   "new-tree")
+
+
+## ---- Combine all results ----
+
+results_df <- bind_rows(
+  ridge_BM_same, ridge_BMmu_same, ridge_OU_same,
+  ridge_BM_new,  ridge_BMmu_new,  ridge_OU_new,
+  mlp_BM_same,   mlp_BMmu_same,   mlp_OU_same,
+  mlp_BM_new,    mlp_BMmu_new,    mlp_OU_new,
+  gnn_BM_same,   gnn_BMmu_same,   gnn_OU_same,
+  gnn_BM_new,    gnn_BMmu_new,    gnn_OU_new
+)
+
+results_df
+
+```
+
+# Plot
+
+```{r}
+ggplot(results_df, aes(x = model, y = AGG_R2, fill = topology)) +
+  geom_col(position = position_dodge(width = 0.7)) +
+  facet_wrap(~ process, nrow = 1) +
+  theme_minimal(base_size = 13) +
+  labs(
+    title = "Ancestral state prediction: Ridge vs MLP vs GNN",
+    subtitle = "Aggregated R² across internal nodes\nSame-tree vs new-tree, under BM / BM+μ / OU",
+    x = "Model",
+    y = "Aggregated R²",
+    fill = "Topology"
+  )
+
+```
+
+```{r}
+## --- Ridge: BM, fixed tree (validation set) ---
+Yval_BM_ridge   <- BM_DataBase$val$Y
+Yhat_BM_ridge   <- predict(ridged_CV_BM, newx = BM_DataBase$val$X,
+                           s = ridged_CV_BM$lambda.min)[,,1]
+
+## --- MLP: BM, fixed tree (validation set) ---
+Xval_BM <- BM_DataBase$val$X
+Xval_BM_s <- sweep(sweep(Xval_BM, 2, X_mean, "-"), 2, X_sd, "/")
+Xval_BM_t <- torch_tensor(Xval_BM_s, dtype = torch_float(), device = device)
+
+mlp$eval()
+with_no_grad({
+  Yhat_BM_mlp_std_t <- mlp(Xval_BM_t)
+})
+Yhat_BM_mlp_std <- as.matrix(Yhat_BM_mlp_std_t$to(device = torch_device("cpu")))
+Yhat_BM_mlp     <- sweep(sweep(Yhat_BM_mlp_std, 2, Y_sd, "*"), 2, Y_mean, "+")
+
+## --- GNN: BM, fixed tree (validation set) ---
+dataset_val_BM <- build_graph_dataset_from_DB(BM_DataBase, split = "val")
+
+true_all_gnn <- c()
+pred_all_gnn <- c()
+
+net_BM$eval()
+with_no_grad({
+  for (g in dataset_val_BM) {
+    edges  <- g$edges$to(dtype = torch_long(), device = device)
+    ew     <- g$edge_weight$to(device = device)
+    feat   <- g$feat$to(device = device)
+    target <- g$target$to(device = device)
+    mask_i <- g$mask_internal
+    
+    phat <- net_BM(feat, edges, ew)$cpu()$squeeze()
+    tvec <- target$cpu()$squeeze()
+    ints <- as_array(mask_i)
+    
+    true_all_gnn <- c(true_all_gnn, as.numeric(tvec[ints]))
+    pred_all_gnn <- c(pred_all_gnn, as.numeric(phat[ints]))
+  }
+})
+
+## --- Collect into one long data frame ---
+
+df_pt <- bind_rows(
+  tibble(
+    model = "Ridge",
+    true  = as.numeric(Yval_BM_ridge),
+    pred  = as.numeric(Yhat_BM_ridge)
+  ),
+  tibble(
+    model = "MLP",
+    true  = as.numeric(Yval_BM_ridge),
+    pred  = as.numeric(Yhat_BM_mlp)
+  ),
+  tibble(
+    model = "GNN",
+    true  = true_all_gnn,
+    pred  = pred_all_gnn
+  )
+)
+
+ggplot(df_pt, aes(x = true, y = pred)) +
+  geom_point(alpha = 0.4, size = 1) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2) +
+  facet_wrap(~ model, scales = "free") +
+  theme_minimal(base_size = 13) +
+  labs(
+    title = "Internal-node predictions vs true values (BM, fixed tree)",
+    x = "True internal value",
+    y = "Predicted internal value"
+  )
+
+```
+
+node depths and per-node R²
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+# R² per column (node)
+r2_vec <- function(Ytrue, Ypred) {
+  vapply(seq_len(ncol(Ytrue)), function(j) {
+    y  <- Ytrue[, j]
+    yp <- Ypred[, j]
+    1 - sum((y - yp)^2) / sum((y - mean(y))^2)
+  }, numeric(1))
+}
+
+# Depth of each node from root (using ape::nodeHeights)
+node_depths_from_root <- function(tree) {
+  h <- nodeHeights(tree)                 # matrix: edges × (start,end)
+  child <- tree$edge[,2]                # child node index for each edge
+  tapply(h[,2], child, mean)            # named by node index
+}
+
+```
+
+```{r}
+compute_nodeR2 <- function(DB, Yhat, model_name, process_name) {
+  Ytrue <- DB$val$Y
+  
+  stopifnot(
+    all(dim(Ytrue) == dim(Yhat)),
+    all(colnames(Ytrue) == colnames(Yhat))
+  )
+  
+  # R² per internal node (column)
+  r2_per_node <- r2_vec(Ytrue, Yhat)
+  
+  # Node depths
+  tree       <- DB$tree
+  depth_all  <- node_depths_from_root(tree)
+  internal_ids <- colnames(Ytrue)     # should match DB$ids
+  
+  depth_int <- depth_all[internal_ids]
+  
+  data.frame(
+    node    = internal_ids,
+    depth   = as.numeric(depth_int),
+    R2      = as.numeric(r2_per_node),
+    model   = model_name,
+    process = process_name,
+    row.names = NULL
+  )
+}
+
+```
+
+Prediction helpers for each model class
+
+```{r}
+# Ridge predictions on validation splits
+ridge_pred_mat <- list(
+  BM   = predict(ridged_CV_BM,   newx = BM_DataBase$val$X,
+                 s = ridged_CV_BM$lambda.min)[,,1],
+  BMmu = predict(ridged_CV_BMmu, newx = BMmu_DataBase$val$X,
+                 s = ridged_CV_BMmu$lambda.min)[,,1],
+  OU   = predict(ridged_CV_OU,   newx = OU_DataBase$val$X,
+                 s = ridged_CV_OU$lambda.min)[,,1]
+)
+
+# Predict internal nodes for any DB using the BM-trained MLP
+predict_mlp_matrix <- function(DB, mlp, X_mean, X_sd, Y_mean, Y_sd) {
+  Xval <- DB$val$X
+  # standardize using BM training stats
+  Xs <- sweep(sweep(Xval, 2, X_mean, "-"), 2, X_sd, "/")
+  X_t <- torch_tensor(Xs, dtype = torch_float(), device = device)
+  
+  mlp$eval()
+  with_no_grad({
+    Yhat_std_t <- mlp(X_t)
+  })
+  Yhat_std <- as.matrix(Yhat_std_t$to(device = torch_device("cpu")))
+  # unscale to original scale of BM training Y
+  sweep(sweep(Yhat_std, 2, Y_sd, "*"), 2, Y_mean, "+")
+}
+
+mlp_pred_mat <- list(
+  BM   = predict_mlp_matrix(BM_DataBase,   mlp, X_mean, X_sd, Y_mean, Y_sd),
+  BMmu = predict_mlp_matrix(BMmu_DataBase, mlp, X_mean, X_sd, Y_mean, Y_sd),
+  OU   = predict_mlp_matrix(OU_DataBase,   mlp, X_mean, X_sd, Y_mean, Y_sd)
+)
+
+
+
+predict_gnn_matrix <- function(DB, net) {
+  dataset_val <- build_graph_dataset_from_DB(DB, split = "val")
+  tree  <- DB$tree
+  Ntip  <- length(tree$tip.label)
+  Nnode <- tree$Nnode
+  
+  n_sims <- length(dataset_val)
+  Yhat_mat <- matrix(NA_real_, nrow = n_sims, ncol = Nnode)
+  
+  net$eval()
+  with_no_grad({
+    for (i in seq_len(n_sims)) {
+      g <- dataset_val[[i]]
+      edges  <- g$edges$to(dtype = torch_long(), device = device)
+      ew     <- g$edge_weight$to(device = device)
+      feat   <- g$feat$to(device = device)
+      target <- g$target$to(device = device)   # not strictly needed here
+      mask_i <- g$mask_internal
+      
+      phat <- net(feat, edges, ew)$cpu()$squeeze()
+      ints <- as_array(mask_i)
+      Yhat_mat[i, ] <- as.numeric(phat[ints])
+    }
+  })
+  
+  colnames(Yhat_mat) <- DB$ids  # internal ids from your DB objects
+  Yhat_mat
+}
+
+gnn_pred_mat <- list(
+  BM   = predict_gnn_matrix(BM_DataBase,   net_BM),
+  BMmu = predict_gnn_matrix(BMmu_DataBase, net_BMmu),
+  OU   = predict_gnn_matrix(OU_DataBase,   net_OU)
+)
+
+
+```
+
+Merging 9 models
+
+```{r}
+# Ridge node-level R² vs depth
+ridge_BM_nodeR2   <- compute_nodeR2(BM_DataBase,   ridge_pred_mat$BM,   "Ridge", "BM")
+ridge_BMmu_nodeR2 <- compute_nodeR2(BMmu_DataBase, ridge_pred_mat$BMmu, "Ridge", "BM+μ")
+ridge_OU_nodeR2   <- compute_nodeR2(OU_DataBase,   ridge_pred_mat$OU,   "Ridge", "OU")
+
+# MLP node-level R² vs depth
+mlp_BM_nodeR2   <- compute_nodeR2(BM_DataBase,   mlp_pred_mat$BM,   "MLP", "BM")
+mlp_BMmu_nodeR2 <- compute_nodeR2(BMmu_DataBase, mlp_pred_mat$BMmu, "MLP", "BM+μ")
+mlp_OU_nodeR2   <- compute_nodeR2(OU_DataBase,   mlp_pred_mat$OU,   "MLP", "OU")
+
+# GNN node-level R² vs depth
+gnn_BM_nodeR2   <- compute_nodeR2(BM_DataBase,   gnn_pred_mat$BM,   "GNN", "BM")
+gnn_BMmu_nodeR2 <- compute_nodeR2(BMmu_DataBase, gnn_pred_mat$BMmu, "GNN", "BM+μ")
+gnn_OU_nodeR2   <- compute_nodeR2(OU_DataBase,   gnn_pred_mat$OU,   "GNN", "OU")
+
+# Merge all 9
+nodeR2_all <- bind_rows(
+  ridge_BM_nodeR2,   mlp_BM_nodeR2,   gnn_BM_nodeR2,
+  ridge_BMmu_nodeR2, mlp_BMmu_nodeR2, gnn_BMmu_nodeR2,
+  ridge_OU_nodeR2,   mlp_OU_nodeR2,   gnn_OU_nodeR2
+)
+
+```
+
+Plot
+
+```{r}
+ggplot(nodeR2_all, aes(x = depth, y = R2, color = model)) +
+  geom_point(size = 2, alpha = 0.8) +
+  geom_smooth(se = FALSE, method = "loess", linewidth = 1) +
+  facet_wrap(~ process, nrow = 1) +
+  theme_minimal(base_size = 13) +
+  labs(
+    title = "Node-level R² vs Depth for Ridge, MLP, and GNN",
+    x = "Distance from Root",
+    y = "R² per Internal Node",
+    color = "Model"
+  )
+
+```
+
+HOWEVER: Surprisly Ridge is better but NN needs more epochs to reduce loss function
