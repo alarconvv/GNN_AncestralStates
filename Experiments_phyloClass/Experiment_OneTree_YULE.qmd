@@ -1,0 +1,1673 @@
+---
+title: "Ancestral state reconstrution: tree vs non-tree"
+author: "Viviana Romero"
+format: html
+editor: visual
+---
+
+# Experiment N1: one fixed tree (yule) DEC 2025
+
+H1: Under BM, a multivariate ridge regression could perform well, because BM is a Gaussian process and the conditional mean is linear. Linearity remains through simulations
+
+H2: As we move to BM+μ and OU, and change the tree, MSE and unexplained variance should increase, especially for models that do not see the tree.
+
+H3: Cross-topology prediction will degrade substantially because covariance matrices change when the tree changes.
+
+H4: If the algorithm learn from the tree the prediction will have high accurate and more robust when changing the tree.
+
+# 0. Set up experiment
+
+```{r}
+# set seed for simulation
+set.seed(999)
+
+
+# load libraries
+library(ape)
+library(phytools)
+library(glmnet)
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(viridis)
+library(torch)
+```
+
+# 1. Simulation Design
+
+## 1.1 Trees and trait dataset
+
+Training and validation topology:
+
+Yule tree with n = 36 tips, b = 1, d = 0, scale = 1.
+
+```{r}
+# simulate the tree to map traits and use for training and validation
+tree_fix <- pbtree(b = 1, d = 0, n = 50, scale = 1.0)
+
+```
+
+Test topology:
+
+A different birth–death tree with the same settings.
+
+Yule tree with n = 36 tips, b = 1, d = 0, scale = 1.
+
+```{r}
+
+# simulate the tree to map traits and use for model evaluation (testing)
+tree_test <- pbtree(b = 1, d = 0, n = 50, scale = 1)
+
+
+```
+
+## 1.2 Processes
+
+On each tree, simulate continuous traits with 500 simulations and split into 70% train and 30% validation on each process.
+
+```{r}
+# Load function for databases
+
+source("functionsN1.R")
+```
+
+### 1.2.1 Brownian Motion Dataset:
+
+BM: fastBM(sig2 = 0.7, internal = TRUE)
+
+#### 1.2.1.1 Fix_tree for training and validation
+
+```{r}
+BM_db <- simulate_Trait_DataBase(
+  tree      = tree_fix,
+  model     = "BM",
+  sig2      = 0.7,
+  nTraitSim = 1000,
+  valFract  = 0.3
+)
+
+
+```
+
+#### 1.2.1.2 Test_tree for testing model cross tree
+
+```{r}
+BM_DB_test <- simulate_Trait_DataBase(tree = tree_test, sig2 = 0.7, nTraitSim = 1000, valFract = 0.99)
+
+```
+
+### 1.2.2 Brownian Motion + $mu$ Dataset:
+
+BM+μ: fastBM(sig2 = 0.7, mu = 0.5, internal = TRUE)
+
+#### 1.2.2.1 Fix_tree for training and validation
+
+```{r}
+BMmu_db <- simulate_Trait_DataBase(
+  tree      = tree_fix,
+  model     = "BMmu",
+  sig2      = 0.7,
+  mu        = 0.5,
+  nTraitSim = 1000,
+  valFract  = 0.3
+)
+```
+
+#### 1.2.2.2 Test_tree for testing model cross tree
+
+```{r}
+BMmu_DB_test  <- simulate_Trait_DataBase(tree = tree_test, sig2 = 0.7, mu = 0.5, nTraitSim = 1000, valFract = 0.99)
+
+```
+
+### 1.2.3 OU Dataset:
+
+OU: fastBM(sig2 = 0.7, alpha = 1, theta = 0, internal = TRUE)
+
+#### 1.2.3.1 Fix_tree for training and validation
+
+```{r}
+OU_db <- simulate_Trait_DataBase(
+  tree      = tree_fix,
+  model     = "OU",
+  sig2      = 0.7,
+  alpha     = 2,
+  theta     = 1,
+  nTraitSim = 1000,
+  valFract  = 0.3
+)
+```
+
+#### 1.2.3.2 Test_tree for testing model cross tree
+
+```{r}
+OU_DB_test   <- simulate_Trait_DataBase(tree = tree_test, sig2 = 0.7, alpha = 2, theta = 1, nTraitSim = 1000, valFract = 0.99)
+```
+
+# 2. Models
+
+## 2.1 Ridge regression (multiresponse)
+
+glmnet with family = "mgaussian", alpha = 0, for linear mapping from tip values to internal nodes.
+
+Learn from:
+
+𝑌 \^ = 𝑋 𝐵 Y \^ =XB
+
+### 2.1.1 Training Validation and test for BM model
+
+```{r}
+
+# training under BM+mu model 
+ridged_CV_BM <- cv.glmnet(
+  x = BM_db$train$X,
+  y = BM_db$train$Y,
+  alpha = 0, 
+    family = "mgaussian",
+    standardize = TRUE,
+    gamma = c(0, 0.25, 0.5, 0.75, 1),
+    type.measure = "mse",
+    nfolds = 20
+)
+
+
+# Best lambda fro predictions
+lambda_opt_BM <- ridged_CV_BM$lambda.min
+
+
+####################### VALIDATION ##################
+# Mean Square Error in training ()
+ridged_CV_BM
+#Fit final model at lambda_opt 
+Nodeshat_val_BM <- predict(ridged_CV_BM, newx = BM_db$val$X, s = lambda_opt_BM)[,,1]  
+
+
+# MSE
+mse_BM <- mean((BM_db$val$Y - Nodeshat_val_BM)^2)
+
+
+#R2
+r2_BM  <- r2(y_true =  BM_db$val$Y, y_pred = Nodeshat_val_BM, na.rm = T)
+
+  
+  
+  
+  cat("\n=== RIDGE EXPERIMENT Fix tree - BM ===\n")
+  cat(sprintf("Tips: %d | Internals: %d | Sims: 500\n", BM_db$Ntip, BM_db$Nnode))
+  cat(sprintf("lambda*: %.4g | standardize=TRUE | folds=10\n",
+              lambda_opt_BM))
+  cat(sprintf(" Test MSE: %.4f\n", mse_BM))
+  cat(sprintf("Test R2 median: %.3f | IQR: %.3f / %.3f\n",
+              median(r2_BM, na.rm=TRUE),
+              quantile(r2_BM, .25, na.rm=TRUE),
+              quantile(r2_BM, .75, na.rm=TRUE)))
+  
+####################### TEST ##################
+  
+  res_BM_newtree   <- eval_cross_tree(BM_DB_test,   ridged_CV_BM, lambda_opt_BM, label = "BM (new tree)")
+
+```
+
+### 2.1.2 Training Validation and test for BMmu model
+
+```{r}
+####################### TRAINING ##################
+
+# training under BM+mu model 
+ridged_CV_BMmu <- cv.glmnet(
+  x = BMmu_db$train$X,
+  y = BMmu_db$train$Y,
+  alpha = 0, 
+    family = "mgaussian",
+    standardize = TRUE,
+    gamma = c(0, 0.25, 0.5, 0.75, 1),
+    type.measure = "mse",
+    nfolds = 20
+)
+
+
+# Best lambda fro predictions
+lambda_opt_BMmu <- ridged_CV_BMmu$lambda.min
+
+
+####################### VALIDATION ##################
+# Mean Square Error in training ()
+ridged_CV_BMmu
+#Fit final model at lambda_opt 
+Nodeshat_val_BMmu <- predict(ridged_CV_BMmu, newx = BMmu_db$val$X, s = lambda_opt_BMmu)[,,1]  
+
+
+# MSE
+mse_BMmu <- mean((BMmu_db$val$Y - Nodeshat_val_BMmu)^2)
+
+
+#R2
+r2_BMmu  <- r2(y_true =  BMmu_db$val$Y, y_pred = Nodeshat_val_BMmu, na.rm = T)
+
+  
+  
+  
+  cat("\n=== RIDGE EXPERIMENT Fix tree - BMmu ===\n")
+  cat(sprintf("Tips: %d | Internals: %d | Sims: 500\n", BMmu_db$Ntip, BMmu_db$Nnode))
+  cat(sprintf("lambda*: %.4g | standardize=TRUE | folds=10\n",
+              lambda_opt_BMmu))
+  cat(sprintf(" Test MSE: %.4f\n", mse_BMmu))
+  cat(sprintf("Test R2 median: %.3f | IQR: %.3f / %.3f\n",
+              median(r2_BMmu, na.rm=TRUE),
+              quantile(r2_BMmu, .25, na.rm=TRUE),
+              quantile(r2_BMmu, .75, na.rm=TRUE)))
+
+####################### TEST ##################
+  
+  res_BMmu_newtree <- eval_cross_tree(BMmu_DB_test, ridged_CV_BMmu, lambda_opt_BMmu, label = "BM+μ (new tree)")
+
+```
+
+### 2.1.3 Training Validation and test for OU model
+
+```{r}
+####################### TRAINING ##################
+
+# training under BM+mu model 
+ridged_CV_OU <- cv.glmnet(
+  x = OU_db$train$X,
+  y = OU_db$train$Y,
+  alpha = 0, 
+    family = "mgaussian",
+    standardize = TRUE,
+    gamma = c(0, 0.25, 0.5, 0.75, 1),
+    type.measure = "mse",
+    nfolds = 20
+)
+
+
+# Best lambda fro predictions
+lambda_opt_OU <- ridged_CV_OU$lambda.min
+
+
+####################### VALIDATION ##################
+# Mean Square Error in training ()
+ridged_CV_OU
+#Fit final model at lambda_opt 
+Nodeshat_val_OU <- predict(ridged_CV_OU, newx = OU_db$val$X, s = lambda_opt_OU)[,,1]  
+
+
+# MSE
+mse_OU <- mean((OU_db$val$Y - Nodeshat_val_OU)^2)
+
+
+#R2
+r2_OU  <- r2(y_true =  OU_db$val$Y, y_pred =  Nodeshat_val_OU,na.rm = T)
+
+  
+  
+  
+  cat("\n=== RIDGE EXPERIMENT Fix tree - OU ===\n")
+  cat(sprintf("Tips: %d | Internals: %d | Sims: 500\n", OU_db$Ntip, OU_db$Nnode))
+  cat(sprintf("lambda*: %.4g | standardize=TRUE | folds=10\n",
+              lambda_opt_OU))
+  cat(sprintf(" Test MSE: %.4f\n", mse_OU))
+  cat(sprintf("Test R2 median: %.3f | IQR: %.3f / %.3f\n",
+              median(r2_OU, na.rm=TRUE),
+              quantile(r2_OU, .25, na.rm=TRUE),
+              quantile(r2_OU, .75, na.rm=TRUE)))
+
+####################### TEST ##################
+
+  res_OU_newtree   <- eval_cross_tree(OU_DB_test,   ridged_CV_OU, lambda_opt_OU, label = "OU (new tree)")
+
+```
+
+## 2.2 Multilayer Perceptron (MLP)
+
+Feedforward neural network:
+
+Input: tip vector (36 dims).
+
+Output: internal node vector (Nnode dims).
+
+Architecture: 2 hidden layers (e.g., 64 units, ReLU).
+
+Trained with MSE on standardized data.
+
+```{r}
+# Check cores and define device
+device <- if (backends_mps_is_available()) {
+          device_mps <- torch_device("mps")
+        } else {
+          message("MPS backend not available. Using CPU.")
+          device_mps <- torch_device("cpu")
+        }
+cat("Using device:", device$type, "\n")
+```
+
+### 2.2.1 Multilayer Perceptron for BM
+
+Organize data in tensors
+
+```{r}
+# Original BM data on the original tree
+Xtr <- BM_db$train$X   # sims × tips
+Ytr <- BM_db$train$Y   # sims × nodes
+Xval <- BM_db$val$X
+Yval <- BM_db$val$Y
+
+# Standardize using training stats
+X_mean <- colMeans(Xtr)
+X_sd   <- apply(Xtr, 2, sd)
+X_sd[X_sd == 0] <- 1
+
+Y_mean <- colMeans(Ytr)
+Y_sd   <- apply(Ytr, 2, sd)
+Y_sd[Y_sd == 0] <- 1
+
+scale_X <- function(X) sweep(sweep(X, 2, X_mean, "-"), 2, X_sd, "/")
+scale_Y <- function(Y) sweep(sweep(Y, 2, Y_mean, "-"), 2, Y_sd, "/")
+unscale_Y <- function(Ystd) sweep(sweep(Ystd, 2, Y_sd, "*"), 2, Y_mean, "+")
+
+Xtr_s <- scale_X(Xtr)
+Ytr_s <- scale_Y(Ytr)
+Xval_s <- scale_X(Xval)
+Yval_s <- scale_Y(Yval)
+
+# Torch tensors
+Xtr_t  <- torch_tensor(Xtr_s, dtype = torch_float(), device = device)
+Ytr_t  <- torch_tensor(Ytr_s, dtype = torch_float(), device = device)
+Xval_t <- torch_tensor(Xval_s, dtype = torch_float(), device = device)
+Yval_t <- torch_tensor(Yval_s, dtype = torch_float(), device = device)
+
+input_dim  <- ncol(Xtr)
+output_dim <- ncol(Ytr)
+```
+
+Define metrics for multilayer perceptron and module for BM
+
+```{r}
+
+mlp_BM <- MLP(input_dim, hidden_dim = 64, output_dim, dropout = 0.0)
+
+mlp_BM <- mlp_BM$to(device = device)
+opt <- optim_adam(mlp_BM$parameters, lr = 1e-3, weight_decay = 1e-4)
+loss_fn <- nn_mse_loss()
+```
+
+Training and validation
+
+```{r}
+n_epochs   <- 4000
+batch_size <- 20
+best_val   <- Inf
+best_state <- NULL
+
+n_tr <- nrow(Xtr)
+indices <- 1:n_tr
+
+for (epoch in 1:n_epochs) {
+  mlp_BM$train()
+  idx_shuf <- sample(indices)
+  
+  for (start in seq(1, n_tr, by = batch_size)) {
+    end <- min(start + batch_size - 1, n_tr)
+    batch_idx <- idx_shuf[start:end]
+    
+    xb <- Xtr_t[batch_idx, ]
+    yb <- Ytr_t[batch_idx, ]
+    
+    opt$zero_grad()
+    yhat <- mlp_BM(xb)
+    loss <- loss_fn(yhat, yb)
+    loss$backward()
+    opt$step()
+  }
+  
+  
+  
+  
+  # Validation
+  mlp_BM$eval()
+  with_no_grad({
+    yval_hat <- mlp_BM(Xval_t)
+    val_loss <- as.numeric(loss_fn(yval_hat, Yval_t)$item())
+  })
+  
+   if (epoch %% 1000 == 0) {
+     cat(sprintf("Epoch %3d | val MSE_BM (standardized): %.4f\n", epoch, val_loss))
+   }
+  
+  if (val_loss < best_val) {
+    best_val <- val_loss
+    best_state <- mlp_BM$state_dict()
+  }
+}
+
+if (!is.null(best_state)) {
+  mlp_BM$load_state_dict(best_state)
+  cat("Loaded best MLP_BM state (min val loss).\n")
+}
+```
+
+```{r}
+res_mlp_BM_tree   <- eval_cross_tree_mlp(BM_db,   mlp_BM, X_mean, X_sd, Y_mean, Y_sd,
+                                            label = "BM-trained MLP for BM (fixed tree)",device = "mps")
+
+
+```
+
+Run test using tree_test
+
+```{r}
+res_mlp_BM_newtree   <- eval_cross_tree_mlp(BM_DB_test,   mlp_BM, X_mean, X_sd, Y_mean, Y_sd,
+                                            label = "BM-trained MLP for BM (new tree)",device = "mps")
+
+
+```
+
+### 2.2.2 Multilayer Perceptron for BM + mu
+
+Define metrics for multilayer perceptron and module for BM + mu
+
+```{r}
+# Original BM data on the original tree
+Xtr <- BMmu_db$train$X   # sims × tips
+Ytr <- BMmu_db$train$Y   # sims × nodes
+Xval <- BMmu_db$val$X
+Yval <- BMmu_db$val$Y
+
+# Standardize using training stats
+X_mean <- colMeans(Xtr)
+X_sd   <- apply(Xtr, 2, sd)
+X_sd[X_sd == 0] <- 1
+
+Y_mean <- colMeans(Ytr)
+Y_sd   <- apply(Ytr, 2, sd)
+Y_sd[Y_sd == 0] <- 1
+
+scale_X <- function(X) sweep(sweep(X, 2, X_mean, "-"), 2, X_sd, "/")
+scale_Y <- function(Y) sweep(sweep(Y, 2, Y_mean, "-"), 2, Y_sd, "/")
+unscale_Y <- function(Ystd) sweep(sweep(Ystd, 2, Y_sd, "*"), 2, Y_mean, "+")
+
+Xtr_s <- scale_X(Xtr)
+Ytr_s <- scale_Y(Ytr)
+Xval_s <- scale_X(Xval)
+Yval_s <- scale_Y(Yval)
+
+# Torch tensors
+Xtr_t  <- torch_tensor(Xtr_s, dtype = torch_float(), device = device)
+Ytr_t  <- torch_tensor(Ytr_s, dtype = torch_float(), device = device)
+Xval_t <- torch_tensor(Xval_s, dtype = torch_float(), device = device)
+Yval_t <- torch_tensor(Yval_s, dtype = torch_float(), device = device)
+
+input_dim  <- ncol(Xtr)
+output_dim <- ncol(Ytr)
+```
+
+```{r}
+mlp_BMmu <- MLP(input_dim, hidden_dim = 64, output_dim, dropout = 0.0)
+
+mlp_BMmu <- mlp_BMmu$to(device = device)
+opt <- optim_adam(mlp_BMmu$parameters, lr = 1e-3, weight_decay = 1e-4)
+loss_fn <- nn_mse_loss()
+```
+
+Training and Validation
+
+```{r}
+n_epochs   <- 4000
+batch_size <- 20
+best_val   <- Inf
+best_state <- NULL
+
+n_tr <- nrow(Xtr)
+indices <- 1:n_tr
+
+for (epoch in 1:n_epochs) {
+  mlp_BMmu$train()
+  idx_shuf <- sample(indices)
+  
+  for (start in seq(1, n_tr, by = batch_size)) {
+    end <- min(start + batch_size - 1, n_tr)
+    batch_idx <- idx_shuf[start:end]
+    
+    xb <- Xtr_t[batch_idx, ]
+    yb <- Ytr_t[batch_idx, ]
+    
+    opt$zero_grad()
+    yhat <- mlp_BMmu(xb)
+    loss <- loss_fn(yhat, yb)
+    loss$backward()
+    opt$step()
+  }
+  
+  
+  
+  
+  # Validation
+  mlp_BMmu$eval()
+  with_no_grad({
+    yval_hat <- mlp_BMmu(Xval_t)
+    val_loss <- as.numeric(loss_fn(yval_hat, Yval_t)$item())
+  })
+  
+   if (epoch %% 1000 == 0) {
+     cat(sprintf("Epoch %3d | val MSE_BMmu (standardized): %.4f\n", epoch, val_loss))
+   }
+  
+  if (val_loss < best_val) {
+    best_val <- val_loss
+    best_state <- mlp_BMmu$state_dict()
+  }
+}
+
+if (!is.null(best_state)) {
+  mlp_BMmu$load_state_dict(best_state)
+  cat("Loaded best MLP_BMmu state (min val loss).\n")
+}
+```
+
+```{r}
+
+res_mlp_BMmu_tree <- eval_cross_tree_mlp(BMmu_db, mlp_BMmu, X_mean, X_sd, Y_mean, Y_sd,
+                                            label = "BM-trained MLP for BM+mu (fixed tree)",,device = "mps")
+
+
+```
+
+Run test using tree_test
+
+```{r}
+
+res_mlp_BMmu_newtree <- eval_cross_tree_mlp(BMmu_DB_test, mlp_BMmu, X_mean, X_sd, Y_mean, Y_sd,
+                                            label = "BM-trained MLP for BM+mu (new tree)",device = "mps")
+
+
+```
+
+### 2.2.3 Multilayer Perceptron for OU
+
+Define metrics for multilayer perceptron and module for OU
+
+```{r}
+# Original BM data on the original tree
+Xtr <- OU_db$train$X   # sims × tips
+Ytr <- OU_db$train$Y   # sims × nodes
+Xval <- OU_db$val$X
+Yval <- OU_db$val$Y
+
+# Standardize using training stats
+X_mean <- colMeans(Xtr)
+X_sd   <- apply(Xtr, 2, sd)
+X_sd[X_sd == 0] <- 1
+
+Y_mean <- colMeans(Ytr)
+Y_sd   <- apply(Ytr, 2, sd)
+Y_sd[Y_sd == 0] <- 1
+
+scale_X <- function(X) sweep(sweep(X, 2, X_mean, "-"), 2, X_sd, "/")
+scale_Y <- function(Y) sweep(sweep(Y, 2, Y_mean, "-"), 2, Y_sd, "/")
+unscale_Y <- function(Ystd) sweep(sweep(Ystd, 2, Y_sd, "*"), 2, Y_mean, "+")
+
+Xtr_s <- scale_X(Xtr)
+Ytr_s <- scale_Y(Ytr)
+Xval_s <- scale_X(Xval)
+Yval_s <- scale_Y(Yval)
+
+# Torch tensors
+Xtr_t  <- torch_tensor(Xtr_s, dtype = torch_float(), device = device)
+Ytr_t  <- torch_tensor(Ytr_s, dtype = torch_float(), device = device)
+Xval_t <- torch_tensor(Xval_s, dtype = torch_float(), device = device)
+Yval_t <- torch_tensor(Yval_s, dtype = torch_float(), device = device)
+
+input_dim  <- ncol(Xtr)
+output_dim <- ncol(Ytr)
+```
+
+```{r}
+mlp_OU <- MLP(input_dim, hidden_dim = 64, output_dim, dropout = 0.0)
+
+mlp_OU <- mlp_OU$to(device = device)
+opt <- optim_adam(mlp_OU$parameters, lr = 1e-3, weight_decay = 1e-4)
+loss_fn <- nn_mse_loss()
+```
+
+Training and Validation
+
+```{r}
+n_epochs   <- 4000
+batch_size <- 20
+best_val   <- Inf
+best_state <- NULL
+
+n_tr <- nrow(Xtr)
+indices <- 1:n_tr
+
+for (epoch in 1:n_epochs) {
+  mlp_OU$train()
+  idx_shuf <- sample(indices)
+  
+  for (start in seq(1, n_tr, by = batch_size)) {
+    end <- min(start + batch_size - 1, n_tr)
+    batch_idx <- idx_shuf[start:end]
+    
+    xb <- Xtr_t[batch_idx, ]
+    yb <- Ytr_t[batch_idx, ]
+    
+    opt$zero_grad()
+    yhat <- mlp_OU(xb)
+    loss <- loss_fn(yhat, yb)
+    loss$backward()
+    opt$step()
+  }
+  
+  
+  
+  
+  # Validation
+  mlp_OU$eval()
+  with_no_grad({
+    yval_hat <- mlp_OU(Xval_t)
+    val_loss <- as.numeric(loss_fn(yval_hat, Yval_t)$item())
+  })
+  
+   if (epoch %% 100 == 0) {
+     cat(sprintf("Epoch %3d | val MSE_OU (standardized): %.4f\n", epoch, val_loss))
+   }
+  
+  if (val_loss < best_val) {
+    best_val <- val_loss
+    best_state <- mlp_BM$state_dict()
+  }
+}
+
+if (!is.null(best_state)) {
+  mlp_OU$load_state_dict(best_state)
+  cat("Loaded best MLP_OU state (min val loss).\n")
+}
+```
+
+```{r}
+
+res_mlp_OU_tree   <- eval_cross_tree_mlp(OU_db,   mlp_OU, X_mean, X_sd, Y_mean, Y_sd,
+                                            label = "BM-trained MLP for OU (new tree)",device = "mps")
+
+```
+
+Run test using tree_test
+
+```{r}
+
+res_mlp_OU_newtree   <- eval_cross_tree_mlp(OU_db,   mlp_OU, X_mean, X_sd, Y_mean, Y_sd,
+                                            label = "BM-trained MLP for OU (new tree)",device = "mps")
+
+```
+
+## 2.3 Graph Neural Network (GNN)
+
+Nodes = tips + internal nodes.
+
+Edges = tree edges (undirected) with branch length as weight.
+
+Node features:
+
+observed trait (tips only, internal nodes zeroed),
+
+tip mask (tip vs internal),
+
+depth from root (normalized).
+
+Output: one scalar per node (predicted trait value).
+
+Loss: MSE on internal nodes only.
+
+This is the only model that explicitly encodes topology and branch lengths.
+
+### 2.3.1 Graph Neural Network (GNN) for model BM
+
+```{r}
+
+# Build graph datasets
+GNN_BM_train <- build_graph_dataset_from_DB(BM_db, split = "train")
+GNN_BM_val   <- build_graph_dataset_from_DB(BM_db, split = "val")
+
+get_batch_gnn <- function(dataset, batch_size = 8) {
+  # For same tree, we can just pick one graph per batch
+  idx <- sample(seq_along(dataset), size = min(batch_size, length(dataset)))
+  dataset[idx]
+}
+
+# Collate multiple graphs into one disconnected graph
+collate_graphs <- function(graph_list) {
+  Nlist   <- sapply(graph_list, function(g) g$feat$size()[1])
+  offsets <- c(0, cumsum(Nlist))[1:length(Nlist)]
+  
+  edges_cat <- NULL
+  ew_cat    <- NULL
+  feat_cat  <- NULL
+  target_cat <- NULL
+  mask_int_cat <- NULL
+  
+  for (i in seq_along(graph_list)) {
+    g  <- graph_list[[i]]
+    off <- as.integer(offsets[i])
+    e   <- g$edges$add(off)
+    ew  <- g$edge_weight
+    edges_cat   <- if (is.null(edges_cat)) e   else torch_cat(list(edges_cat, e), dim = 2)
+    ew_cat      <- if (is.null(ew_cat))    ew  else torch_cat(list(ew_cat, ew), dim = 1)
+    feat_cat    <- if (is.null(feat_cat))  g$feat  else torch_cat(list(feat_cat, g$feat), dim = 1)
+    target_cat  <- if (is.null(target_cat)) g$target else torch_cat(list(target_cat, g$target), dim = 1)
+    mask_int_cat <- if (is.null(mask_int_cat)) g$mask_internal else torch_cat(list(mask_int_cat, g$mask_internal), dim = 1)
+  }
+  list(
+    edges = edges_cat$contiguous(),
+    edge_weight = ew_cat$contiguous(),
+    feat = feat_cat$contiguous(),
+    target = target_cat$contiguous(),
+    mask_internal = mask_int_cat
+  )
+}
+
+# Define model & optimizer
+net_BM <- GNNSmall(in_dim = 3, hidden = 64)$to(device = device)
+opt <- optim_adam(net_BM$parameters, lr = 1e-3, weight_decay = 1e-4)
+mse_loss <- nn_mse_loss()
+
+train_steps   <- 4000
+batch_size    <- 20
+report_every  <- 1000
+best_val      <- Inf
+best_state    <- NULL
+
+for (step in 1:train_steps) {
+  net_BM$train()
+  batch_graphs <- get_batch_gnn(GNN_BM_train, batch_size)
+  b <- collate_graphs(batch_graphs)
+  
+  edges <- b$edges$to(dtype = torch_long(), device = device)
+  ew    <- b$edge_weight$to(device = device)
+  feat  <- b$feat$to(device = device)
+  target <- b$target$to(device = device)
+  mask_i <- b$mask_internal$to(device = device)
+  
+  opt$zero_grad()
+  pred <- net_BM(feat, edges, ew)
+  li   <- mse_loss(pred[mask_i, , drop = FALSE], target[mask_i, , drop = FALSE])
+  loss <- li
+  loss$backward()
+  opt$step()
+  
+  if (step %% report_every == 0) {
+    # validation
+    net_BM$eval()
+    with_no_grad({
+      bval <- collate_graphs(GNN_BM_val)
+      edges_v <- bval$edges$to(dtype = torch_long(), device = device)
+      ew_v    <- bval$edge_weight$to(device = device)
+      feat_v  <- bval$feat$to(device = device)
+      target_v <- bval$target$to(device = device)
+      mask_i_v <- bval$mask_internal$to(device = device)
+      
+      pred_v <- net_BM(feat_v, edges_v, ew_v)
+      vli    <- mse_loss(pred_v[mask_i_v, , drop = FALSE], target_v[mask_i_v, , drop = FALSE])
+      val_mse <- as.numeric(vli$item())
+    })
+    cat(sprintf("Step %4d | train=%.4f | val_int_MSE=%.4f\n",
+                step, as.numeric(loss$item()), val_mse))
+    if (val_mse < best_val) {
+      best_val <- val_mse
+      best_state <- net_BM$state_dict()
+    }
+  }
+}
+
+if (!is.null(best_state)) {
+  net_BM$load_state_dict(best_state)
+  cat("Loaded best GNN state (min val MSE).\n")
+}
+```
+
+Validation
+
+```{r}
+res_gnn_BM_val   <- compute_metrics_gnn_DB(BM_db,   net_BM, label = "BM-trained GNN for BM (fixed tree)")
+
+```
+
+Test using validation set (tree test)
+
+```{r}
+res_gnn_BM_newtree   <- compute_metrics_gnn_DB(BM_DB_test, net_BM, label = "BM-trained GNN for BM (new tree)")
+
+```
+
+### 2.3.2 Graph Neural Network (GNN) for model BMmu
+
+```{r}
+
+# Build graph datasets
+GNN_BMmu_train <- build_graph_dataset_from_DB(BMmu_db, split = "train")
+GNN_BMmu_val   <- build_graph_dataset_from_DB(BMmu_db, split = "val")
+
+get_batch_gnn <- function(dataset, batch_size = 8) {
+  # For same tree, we can just pick one graph per batch
+  idx <- sample(seq_along(dataset), size = min(batch_size, length(dataset)))
+  dataset[idx]
+}
+
+# Collate multiple graphs into one disconnected graph
+collate_graphs <- function(graph_list) {
+  Nlist   <- sapply(graph_list, function(g) g$feat$size()[1])
+  offsets <- c(0, cumsum(Nlist))[1:length(Nlist)]
+  
+  edges_cat <- NULL
+  ew_cat    <- NULL
+  feat_cat  <- NULL
+  target_cat <- NULL
+  mask_int_cat <- NULL
+  
+  for (i in seq_along(graph_list)) {
+    g  <- graph_list[[i]]
+    off <- as.integer(offsets[i])
+    e   <- g$edges$add(off)
+    ew  <- g$edge_weight
+    edges_cat   <- if (is.null(edges_cat)) e   else torch_cat(list(edges_cat, e), dim = 2)
+    ew_cat      <- if (is.null(ew_cat))    ew  else torch_cat(list(ew_cat, ew), dim = 1)
+    feat_cat    <- if (is.null(feat_cat))  g$feat  else torch_cat(list(feat_cat, g$feat), dim = 1)
+    target_cat  <- if (is.null(target_cat)) g$target else torch_cat(list(target_cat, g$target), dim = 1)
+    mask_int_cat <- if (is.null(mask_int_cat)) g$mask_internal else torch_cat(list(mask_int_cat, g$mask_internal), dim = 1)
+  }
+  list(
+    edges = edges_cat$contiguous(),
+    edge_weight = ew_cat$contiguous(),
+    feat = feat_cat$contiguous(),
+    target = target_cat$contiguous(),
+    mask_internal = mask_int_cat
+  )
+}
+
+# Define model & optimizer
+net_BMmu <- GNNSmall(in_dim = 3, hidden = 64)$to(device = device)
+opt <- optim_adam(net_BMmu$parameters, lr = 1e-3, weight_decay = 1e-4)
+mse_loss <- nn_mse_loss()
+
+train_steps   <- 4000
+batch_size    <- 20
+report_every  <- 1000
+best_val      <- Inf
+best_state    <- NULL
+
+for (step in 1:train_steps) {
+  net_BMmu$train()
+  batch_graphs <- get_batch_gnn(GNN_BMmu_train, batch_size)
+  b <- collate_graphs(batch_graphs)
+  
+  edges <- b$edges$to(dtype = torch_long(), device = device)
+  ew    <- b$edge_weight$to(device = device)
+  feat  <- b$feat$to(device = device)
+  target <- b$target$to(device = device)
+  mask_i <- b$mask_internal$to(device = device)
+  
+  opt$zero_grad()
+  pred <- net_BMmu(feat, edges, ew)
+  li   <- mse_loss(pred[mask_i, , drop = FALSE], target[mask_i, , drop = FALSE])
+  loss <- li
+  loss$backward()
+  opt$step()
+  
+  if (step %% report_every == 0) {
+    # validation
+    net_BMmu$eval()
+    with_no_grad({
+      bval <- collate_graphs(GNN_BMmu_val)
+      edges_v <- bval$edges$to(dtype = torch_long(), device = device)
+      ew_v    <- bval$edge_weight$to(device = device)
+      feat_v  <- bval$feat$to(device = device)
+      target_v <- bval$target$to(device = device)
+      mask_i_v <- bval$mask_internal$to(device = device)
+      
+      pred_v <- net_BMmu(feat_v, edges_v, ew_v)
+      vli    <- mse_loss(pred_v[mask_i_v, , drop = FALSE], target_v[mask_i_v, , drop = FALSE])
+      val_mse <- as.numeric(vli$item())
+    })
+    cat(sprintf("Step %4d | train=%.4f | val_int_MSE=%.4f\n",
+                step, as.numeric(loss$item()), val_mse))
+    if (val_mse < best_val) {
+      best_val <- val_mse
+      best_state <- net_BMmu$state_dict()
+    }
+  }
+}
+
+if (!is.null(best_state)) {
+  net_BMmu$load_state_dict(best_state)
+  cat("Loaded best GNN state (min val MSE).\n")
+}
+```
+
+Validation
+
+```{r}
+
+res_gnn_BMmu_val <- compute_metrics_gnn_DB(BMmu_db, net_BMmu, label = "BMmu-trained GNN for BM+mu (fixd tree)")
+
+```
+
+Test using validation set (tree test)
+
+```{r}
+
+res_gnn_BMmu_newtree <- compute_metrics_gnn_DB(BMmu_DB_test, net_BMmu, label = "BMmu-trained GNN for BM+mu (new tree)")
+
+```
+
+### 2.3.3 Graph Neural Network (GNN) for model OU
+
+```{r}
+
+# Build graph datasets
+GNN_OU_train <- build_graph_dataset_from_DB(OU_db, split = "train")
+GNN_OU_val   <- build_graph_dataset_from_DB(OU_db, split = "val")
+
+get_batch_gnn <- function(dataset, batch_size = 8) {
+  # For same tree, we can just pick one graph per batch
+  idx <- sample(seq_along(dataset), size = min(batch_size, length(dataset)))
+  dataset[idx]
+}
+
+# Collate multiple graphs into one disconnected graph
+collate_graphs <- function(graph_list) {
+  Nlist   <- sapply(graph_list, function(g) g$feat$size()[1])
+  offsets <- c(0, cumsum(Nlist))[1:length(Nlist)]
+  
+  edges_cat <- NULL
+  ew_cat    <- NULL
+  feat_cat  <- NULL
+  target_cat <- NULL
+  mask_int_cat <- NULL
+  
+  for (i in seq_along(graph_list)) {
+    g  <- graph_list[[i]]
+    off <- as.integer(offsets[i])
+    e   <- g$edges$add(off)
+    ew  <- g$edge_weight
+    edges_cat   <- if (is.null(edges_cat)) e   else torch_cat(list(edges_cat, e), dim = 2)
+    ew_cat      <- if (is.null(ew_cat))    ew  else torch_cat(list(ew_cat, ew), dim = 1)
+    feat_cat    <- if (is.null(feat_cat))  g$feat  else torch_cat(list(feat_cat, g$feat), dim = 1)
+    target_cat  <- if (is.null(target_cat)) g$target else torch_cat(list(target_cat, g$target), dim = 1)
+    mask_int_cat <- if (is.null(mask_int_cat)) g$mask_internal else torch_cat(list(mask_int_cat, g$mask_internal), dim = 1)
+  }
+  list(
+    edges = edges_cat$contiguous(),
+    edge_weight = ew_cat$contiguous(),
+    feat = feat_cat$contiguous(),
+    target = target_cat$contiguous(),
+    mask_internal = mask_int_cat
+  )
+}
+
+# Define model & optimizer
+net_OU <- GNNSmall(in_dim = 3, hidden = 64)$to(device = device)
+opt <- optim_adam(net_OU$parameters, lr = 1e-3, weight_decay = 1e-4)
+mse_loss <- nn_mse_loss()
+
+train_steps   <- 4000
+batch_size    <- 20
+report_every  <- 1000
+best_val      <- Inf
+best_state    <- NULL
+
+for (step in 1:train_steps) {
+  net_OU$train()
+  batch_graphs <- get_batch_gnn(GNN_OU_train, batch_size)
+  b <- collate_graphs(batch_graphs)
+  
+  edges <- b$edges$to(dtype = torch_long(), device = device)
+  ew    <- b$edge_weight$to(device = device)
+  feat  <- b$feat$to(device = device)
+  target <- b$target$to(device = device)
+  mask_i <- b$mask_internal$to(device = device)
+  
+  opt$zero_grad()
+  pred <- net_OU(feat, edges, ew)
+  li   <- mse_loss(pred[mask_i, , drop = FALSE], target[mask_i, , drop = FALSE])
+  loss <- li
+  loss$backward()
+  opt$step()
+  
+  if (step %% report_every == 0) {
+    # validation
+    net_OU$eval()
+    with_no_grad({
+      bval <- collate_graphs(GNN_OU_val)
+      edges_v <- bval$edges$to(dtype = torch_long(), device = device)
+      ew_v    <- bval$edge_weight$to(device = device)
+      feat_v  <- bval$feat$to(device = device)
+      target_v <- bval$target$to(device = device)
+      mask_i_v <- bval$mask_internal$to(device = device)
+      
+      pred_v <- net_OU(feat_v, edges_v, ew_v)
+      vli    <- mse_loss(pred_v[mask_i_v, , drop = FALSE], target_v[mask_i_v, , drop = FALSE])
+      val_mse <- as.numeric(vli$item())
+    })
+    cat(sprintf("Step %4d | train=%.4f | val_int_MSE=%.4f\n",
+                step, as.numeric(loss$item()), val_mse))
+    if (val_mse < best_val) {
+      best_val <- val_mse
+      best_state <- net_OU$state_dict()
+    }
+  }
+}
+
+if (!is.null(best_state)) {
+  net_OU$load_state_dict(best_state)
+  cat("Loaded best GNN state (min val MSE).\n")
+}
+```
+
+```{r}
+
+res_gnn_OU_val   <- compute_metrics_gnn_DB(OU_db,   net_OU, label = "OU-trained GNN for OU (fixed tree)")
+```
+
+Test using validation set (tree test)
+
+```{r}
+
+
+res_gnn_OU_newtree   <- compute_metrics_gnn_DB(OU_DB_test,   net_OU, label = "OU-trained GNN for OU (new tree)")
+```
+
+
+# 2.4 Likelihood
+
+plot trees
+
+```{r}
+plot(tree_fix, mar= c(3,3,1,1))
+args(axis)
+axis(side=1)
+axis(2)
+grid()
+
+
+plot(tree_test)
+```
+
+
+## 2.4.1 BM
+
+```{r}
+# Fixed tree (validation split)
+res_like_BM_tree <- eval_fastAnc_DB(tree = BM_db$tree,
+  DB   = BM_db,
+  label = "fastAnc on BM (fixed tree)"
+)
+
+# New tree (validation split on BM_DB_test)
+res_like_BM_newtree <- eval_fastAnc_DB(tree = tree_test,
+  DB   = BM_db,
+  label = "fastAnc on BM (new tree)"
+)
+
+```
+
+## 2.4.2 BM mu
+
+```{r}
+# Fixed tree
+res_like_BMmu_tree <- eval_fastAnc_DB(tree = BMmu_db$tree,
+  DB   = BMmu_db,
+  label = "fastAnc on BM+mu (fixed tree)"
+)
+
+# New tree
+res_like_BMmu_newtree <- eval_fastAnc_DB(tree = tree_test,
+  DB   = BMmu_db,
+  label = "fastAnc on BM+mu (new tree)"
+)
+
+```
+
+
+## 2.4.3 OU
+
+```{r}
+# Fixed tree
+res_like_OU_tree <- eval_fastAnc_DB(tree = OU_db$tree,
+  DB   = OU_db,
+  label = "fastAnc on OU (fixed tree)"
+)
+
+# New tree
+res_like_OU_newtree <- eval_fastAnc_DB(tree = tree_test,
+  DB   = OU_db,
+  label = "fastAnc on OU (new tree)"
+)
+
+```
+
+# 3. Plotting and comparing results
+
+## 3.1 summary results
+
+```{r}
+# Helper: safe median / quantiles (in case of NA)
+
+r2_summary <- function(r2_vec) {
+tibble(
+R2_median = median(r2_vec, na.rm = TRUE),
+R2_q25    = quantile(r2_vec, 0.25, na.rm = TRUE),
+R2_q75    = quantile(r2_vec, 0.75, na.rm = TRUE)
+)
+}
+
+# ---- RIDGE summaries ----
+
+ridge_BM_fix   <- r2_summary(r2_BM)   |> mutate(MSE = mse_BM)
+ridge_BM_new   <- r2_summary(res_BM_newtree$R2)   |> mutate(MSE = res_BM_newtree$MSE)
+
+ridge_BMmu_fix <- r2_summary(r2_BMmu) |> mutate(MSE = mse_BMmu)
+ridge_BMmu_new <- r2_summary(res_BMmu_newtree$R2) |> mutate(MSE = res_BMmu_newtree$MSE)
+
+ridge_OU_fix   <- r2_summary(r2_OU)   |> mutate(MSE = mse_OU)
+ridge_OU_new   <- r2_summary(res_OU_newtree$R2)   |> mutate(MSE = res_OU_newtree$MSE)
+
+ridge_tbl <- bind_rows(
+ridge_BM_fix   |> mutate(model = "Ridge", process = "BM",   tree = "fixed"),
+ridge_BM_new   |> mutate(model = "Ridge", process = "BM",   tree = "new"),
+ridge_BMmu_fix |> mutate(model = "Ridge", process = "BM+mu",tree = "fixed"),
+ridge_BMmu_new |> mutate(model = "Ridge", process = "BM+mu",tree = "new"),
+ridge_OU_fix   |> mutate(model = "Ridge", process = "OU",   tree = "fixed"),
+ridge_OU_new   |> mutate(model = "Ridge", process = "OU",   tree = "new")
+)
+
+# ---- MLP summaries ----
+
+mlp_BM_fix   <- r2_summary(res_mlp_BM_tree$R2)     |> mutate(MSE = res_mlp_BM_tree$MSE)
+mlp_BM_new   <- r2_summary(res_mlp_BM_newtree$R2)  |> mutate(MSE = res_mlp_BM_newtree$MSE)
+
+mlp_BMmu_fix <- r2_summary(res_mlp_BMmu_tree$R2)   |> mutate(MSE = res_mlp_BMmu_tree$MSE)
+mlp_BMmu_new <- r2_summary(res_mlp_BMmu_newtree$R2)|> mutate(MSE = res_mlp_BMmu_newtree$MSE)
+
+mlp_OU_fix   <- r2_summary(res_mlp_OU_tree$R2)     |> mutate(MSE = res_mlp_OU_tree$MSE)
+mlp_OU_new   <- r2_summary(res_mlp_OU_newtree$R2)  |> mutate(MSE = res_mlp_OU_newtree$MSE)
+
+mlp_tbl <- bind_rows(
+mlp_BM_fix   |> mutate(model = "MLP", process = "BM",   tree = "fixed"),
+mlp_BM_new   |> mutate(model = "MLP", process = "BM",   tree = "new"),
+mlp_BMmu_fix |> mutate(model = "MLP", process = "BM+mu",tree = "fixed"),
+mlp_BMmu_new |> mutate(model = "MLP", process = "BM+mu",tree = "new"),
+mlp_OU_fix   |> mutate(model = "MLP", process = "OU",   tree = "fixed"),
+mlp_OU_new   |> mutate(model = "MLP", process = "OU",   tree = "new")
+)
+
+# ---- GNN summaries (GNN already returns one pooled R²) ----
+
+gnn_BM_fix   <- tibble(MSE = res_gnn_BM_val$MSE,     R2_median = res_gnn_BM_val$R2,
+R2_q25 = NA_real_, R2_q75 = NA_real_)
+gnn_BM_new   <- tibble(MSE = res_gnn_BM_newtree$MSE, R2_median = res_gnn_BM_newtree$R2,
+R2_q25 = NA_real_, R2_q75 = NA_real_)
+
+gnn_BMmu_fix <- tibble(MSE = res_gnn_BMmu_val$MSE,     R2_median = res_gnn_BMmu_val$R2,
+R2_q25 = NA_real_, R2_q75 = NA_real_)
+gnn_BMmu_new <- tibble(MSE = res_gnn_BMmu_newtree$MSE, R2_median = res_gnn_BMmu_newtree$R2,
+R2_q25 = NA_real_, R2_q75 = NA_real_)
+
+gnn_OU_fix   <- tibble(MSE = res_gnn_OU_val$MSE,     R2_median = res_gnn_OU_val$R2,
+R2_q25 = NA_real_, R2_q75 = NA_real_)
+gnn_OU_new   <- tibble(MSE = res_gnn_OU_newtree$MSE, R2_median = res_gnn_OU_newtree$R2,
+R2_q25 = NA_real_, R2_q75 = NA_real_)
+
+gnn_tbl <- bind_rows(
+gnn_BM_fix   |> mutate(model = "GNN", process = "BM",   tree = "fixed"),
+gnn_BM_new   |> mutate(model = "GNN", process = "BM",   tree = "new"),
+gnn_BMmu_fix |> mutate(model = "GNN", process = "BM+mu",tree = "fixed"),
+gnn_BMmu_new |> mutate(model = "GNN", process = "BM+mu",tree = "new"),
+gnn_OU_fix   |> mutate(model = "GNN", process = "OU",   tree = "fixed"),
+gnn_OU_new   |> mutate(model = "GNN", process = "OU",   tree = "new")
+)
+
+# ---- Combine all models ----
+
+results_summary <- bind_rows(ridge_tbl, mlp_tbl, gnn_tbl) |>
+mutate(
+model   = factor(model,   levels = c("Ridge", "MLP", "GNN")),
+process = factor(process, levels = c("BM", "BM+mu", "OU")),
+tree    = factor(tree,    levels = c("fixed", "new"))
+)
+
+results_summary
+
+```
+
+
+
+
+
+Addd to result summary
+
+```{r}
+# ---- Likelihood (fastAnc) summaries ----
+like_BM_fix   <- r2_summary(res_like_BM_tree$R2)       |> mutate(MSE = res_like_BM_tree$MSE)
+like_BM_new   <- r2_summary(res_like_BM_newtree$R2)    |> mutate(MSE = res_like_BM_newtree$MSE)
+
+like_BMmu_fix <- r2_summary(res_like_BMmu_tree$R2)     |> mutate(MSE = res_like_BMmu_tree$MSE)
+like_BMmu_new <- r2_summary(res_like_BMmu_newtree$R2)  |> mutate(MSE = res_like_BMmu_newtree$MSE)
+
+like_OU_fix   <- r2_summary(res_like_OU_tree$R2)       |> mutate(MSE = res_like_OU_tree$MSE)
+like_OU_new   <- r2_summary(res_like_OU_newtree$R2)    |> mutate(MSE = res_like_OU_newtree$MSE)
+
+lik_tbl <- bind_rows(
+  like_BM_fix   |> mutate(model = "Likelihood", process = "BM",    tree = "fixed"),
+  like_BM_new   |> mutate(model = "Likelihood", process = "BM",    tree = "new"),
+  like_BMmu_fix |> mutate(model = "Likelihood", process = "BM+mu", tree = "fixed"),
+  like_BMmu_new |> mutate(model = "Likelihood", process = "BM+mu", tree = "new"),
+  like_OU_fix   |> mutate(model = "Likelihood", process = "OU",    tree = "fixed"),
+  like_OU_new   |> mutate(model = "Likelihood", process = "OU",    tree = "new")
+)
+
+```
+
+```{r}
+results_summary <- bind_rows(ridge_tbl, mlp_tbl, gnn_tbl, lik_tbl) |>
+  mutate(
+    model   = factor(model,   levels = c("Likelihood", "Ridge", "MLP", "GNN")),
+    process = factor(process, levels = c("BM", "BM+mu", "OU")),
+    tree    = factor(tree,    levels = c("fixed", "new"))
+  )
+
+results_summary
+
+```
+
+
+
+
+
+
+
+
+## 3.2 Plot for H1
+
+Under BM, ridge should perform well because BM is Gaussian and the conditional mean is linear.
+
+Here we:
+
+Focus on BM / fixed tree
+
+Compare Ridge vs MLP vs GNN
+
+Plot both MSE and R² median
+
+
+```{r}
+# H1: Performance under BM, fixed tree
+
+bm_fixed <- results_summary |>
+filter(process == "BM", tree == "fixed")
+
+bm_fixed
+
+```
+
+```{r}
+# H1a: MSE under BM on fixed tree
+
+ggplot(bm_fixed,
+aes(x = model, y = MSE, fill = model)) +
+geom_col(width = 0.6) +
+scale_fill_viridis_d(option = "D", end = 0.9) +
+labs(
+title = "H1: MSE under BM (fixed tree)",
+x = "Model",
+y = "MSE (internal nodes)"
+) +
+theme_minimal(base_size = 12) +
+theme(legend.position = "none")
+
+```
+
+```{r}
+# H1b: Median R² under BM on fixed tree
+
+ggplot(bm_fixed,
+aes(x = model, y = R2_median, fill = model)) +
+geom_col(width = 0.6) +
+geom_errorbar(
+aes(ymin = R2_q25, ymax = R2_q75),
+width = 0.15
+) +
+scale_fill_viridis_d(option = "D", end = 0.9) 
+labs(
+title = "H1: Median R² under BM (fixed tree)",
+x = "Model",
+y = "R² (median, with IQR)"
+) +
+theme_minimal(base_size = 12) +
+theme(legend.position = "none")
+
+```
+
+## 3.3 Plots for H2
+
+As we move to BM+μ and OU and change the tree, MSE and unexplained variance should increase, especially for models that do not see the tree.
+
+We want to see:
+
+How MSE and R² change across processes (BM → BM+μ → OU)
+
+For fixed vs new tree
+
+For each model
+
+```{r}
+# R2
+ggplot(results_summary,
+aes(x = process, y = R2_median, fill = model)) +
+geom_col(position = position_dodge(width = 0.8)) +
+facet_wrap(~ tree, nrow = 1) +
+scale_fill_viridis_d(option = "D", end = 0.9) +
+labs(
+title = "H2: R2 across processes and trees",
+x = "Process",
+y = "MSE (internal nodes)",
+fill = "Model"
+) +
+theme_minimal(base_size = 12) +
+theme(legend.position = "bottom")
+
+
+
+
+```
+```{r}
+# MSE
+ggplot(results_summary,
+aes(x = process, y = MSE, fill = model)) +
+geom_col(position = position_dodge(width = 0.8)) +
+facet_wrap(~ tree, nrow = 1) +
+scale_fill_viridis_d(option = "D", end = 0.9) +
+labs(
+title = "H2: MSE across processes and trees",
+x = "Process",
+y = "MSE (internal nodes)",
+fill = "Model"
+) +
+theme_minimal(base_size = 12) +
+theme(legend.position = "bottom")
+```
+
+
+## 3.4 Plots for H3 & H4 (cross-topology robustness)
+
+H3: Cross-topology prediction will degrade because covariance changes when the tree changes.
+H4: If the algorithm uses the tree, predictions should be more robust to changing the tree (GNN vs Ridge/MLP).
+
+So we build delta metrics:
+
+ΔMSE = MSE(new tree) − MSE(fixed tree)
+
+ΔR² = R2_median(new tree) − R2_median(fixed tree)
+
+Small |Δ| means robust to tree change.
+
+
+```{r}
+# Build a wide version: one row per (model, process, tree)
+
+results_wide <- results_summary |>
+select(model, process, tree, MSE, R2_median) |>
+pivot_wider(
+id_cols = c(model, process),
+names_from = tree,
+values_from = c(MSE, R2_median),
+names_sep = "_"
+)
+
+results_wide
+
+
+# Compute deltas: new - fixed
+
+results_delta <- results_wide |>
+mutate(
+delta_MSE = MSE_new - MSE_fixed,
+delta_R2  = R2_median_new - R2_median_fixed
+)
+
+results_delta
+
+```
+
+```{r}
+ggplot(results_delta,
+aes(x = process, y = delta_MSE, fill = model)) +
+geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") +
+geom_col(position = position_dodge(width = 0.8)) +
+scale_fill_viridis_d(option = "D", end = 0.9) +
+labs(
+title = "H3: Change in MSE when moving from fixed to new tree",
+x = "Process",
+y = expression(Delta*MSE["new - fixed"]),
+fill = "Model"
+) +
+theme_minimal(base_size = 12) +
+theme(legend.position = "bottom")
+
+```
+
+
+H4
+
+```{r}
+ggplot(results_delta,
+aes(x = process, y = delta_R2, fill = model)) +
+geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") +
+geom_col(position = position_dodge(width = 0.8)) +
+scale_fill_viridis_d(option = "D", end = 0.9) +
+labs(
+title = "H3–H4: Change in median R² when moving from fixed to new tree",
+x = "Process",
+y = expression(Delta*R^2["new - fixed"]),
+fill = "Model"
+) +
+theme_minimal(base_size = 12) +
+theme(legend.position = "bottom")
+
+```
+
+How to read these plots for the hypotheses:
+
+H3: If cross-topology is hard, you expect
+
+delta_MSE > 0 (worse MSE on new tree)
+
+delta_R2 < 0 (lower R² on new tree)
+especially for non-tree models (Ridge, MLP).
+
+H4: If the GNN really “learns the tree”, then across processes:
+
+Its delta_MSE should be smaller than Ridge/MLP
+
+Its delta_R2 should be closer to 0 (more stable across trees)
+
+
+## 3.5 changing prediction rootwards
+
+```{r}
+# Depth of all nodes from the root, optionally normalized to [0,1]
+node_depths_from_root <- function(tree, normalize = TRUE) {
+  if (!inherits(tree, "phylo")) {
+    stop("'tree' must be a 'phylo' object.")
+  }
+  depth <- ape::node.depth.edgelength(tree)  # length Ntip + Nnode
+  names(depth) <- as.character(seq_along(depth))
+  
+  if (normalize && max(depth) > 0) {
+    depth <- depth / max(depth)
+  }
+  depth
+}
+
+
+ridge_pred_mat <- list(
+  BM   = predict(ridged_CV_BM,
+                 newx = BM_db$val$X,
+                 s = lambda_opt_BM)[,,1],
+  BMmu = predict(ridged_CV_BMmu,
+                 newx = BMmu_db$val$X,
+                 s = lambda_opt_BMmu)[,,1],
+  OU   = predict(ridged_CV_OU,
+                 newx = OU_db$val$X,
+                 s = lambda_opt_OU)[,,1]
+)
+
+
+predict_mlp_matrix <- function(DB, mlp, X_mean, X_sd, Y_mean, Y_sd, device) {
+  Xval <- DB$val$X
+  
+  X_sd_safe <- ifelse(X_sd == 0, 1, X_sd)
+  Y_sd_safe <- ifelse(Y_sd == 0, 1, Y_sd)
+  
+  scale_X <- function(X) sweep(sweep(X, 2, X_mean, "-"), 2, X_sd_safe, "/")
+  unscale_Y <- function(Ystd) sweep(sweep(Ystd, 2, Y_sd_safe, "*"), 2, Y_mean, "+")
+  
+  Xs  <- scale_X(Xval)
+  X_t <- torch_tensor(Xs, dtype = torch_float(), device = device)
+  
+  mlp$eval()
+  with_no_grad({
+    Yhat_std_t <- mlp(X_t)
+  })
+  Yhat_std <- as.matrix(as_array(Yhat_std_t$to(device = device)))
+  Yhat     <- unscale_Y(Yhat_std)
+  
+  colnames(Yhat) <- colnames(DB$val$Y)
+  Yhat
+}
+
+# BM MLP predictions (use BM scaling & mlp_BM)
+mlp_pred_mat_BM <- list(
+  BM = predict_mlp_matrix(BM_db,   mlp_BM,   X_mean, X_sd, Y_mean, Y_sd, device)
+)
+
+# For BMmu and OU, you already recomputed X_mean, X_sd, Y_mean, Y_sd
+mlp_pred_mat_BMmu <- list(
+  BMmu = predict_mlp_matrix(BMmu_db, mlp_BMmu,
+                            X_mean, X_sd, Y_mean, Y_sd, device)
+)
+
+mlp_pred_mat_OU <- list(
+  OU = predict_mlp_matrix(OU_db,   mlp_OU,
+                          X_mean, X_sd, Y_mean, Y_sd, device)
+)
+
+mlp_pred_mat <- c(mlp_pred_mat_BM,
+                  mlp_pred_mat_BMmu,
+                  mlp_pred_mat_OU)
+
+
+predict_gnn_matrix <- function(DB, net, device) {
+  dataset_val <- build_graph_dataset_from_DB(DB, split = "val")
+  tree  <- DB$tree
+  Ntip  <- length(tree$tip.label)
+  Nnode <- tree$Nnode
+  
+  n_sims  <- length(dataset_val)
+  Yhat_mat <- matrix(NA_real_, nrow = n_sims, ncol = Nnode)
+  colnames(Yhat_mat) <- DB$ids
+  
+  net$eval()
+  with_no_grad({
+    for (i in seq_len(n_sims)) {
+      g <- dataset_val[[i]]
+      edges  <- g$edges$to(dtype = torch_long(), device = device)
+      ew     <- g$edge_weight$to(device = device)
+      feat   <- g$feat$to(device = device)
+      mask_i <- g$mask_internal
+      
+      phat <- net(feat, edges, ew)$cpu()$squeeze()
+      ints <- as_array(mask_i)
+      Yhat_mat[i, ] <- as.numeric(phat[ints])
+    }
+  })
+  Yhat_mat
+}
+
+gnn_pred_mat <- list(
+  BM   = predict_gnn_matrix(BM_db,   net_BM,   device),
+  BMmu = predict_gnn_matrix(BMmu_db, net_BMmu, device),
+  OU   = predict_gnn_matrix(OU_db,   net_OU,   device)
+)
+
+
+# Subset fastAnc predictions to val sims
+like_pred_mat <- list(
+  BM   = res_like_BM_tree$Yhat[BM_db$valID, , drop = FALSE],
+  BMmu = res_like_BMmu_tree$Yhat[BMmu_db$valID, , drop = FALSE],
+  OU   = res_like_OU_tree$Yhat[OU_db$valID, , drop = FALSE]
+)
+
+
+# --- Likelihood ---
+nodeR2_like <- dplyr::bind_rows(
+  compute_nodeR2(BM_db,   like_pred_mat$BM,   "Likelihood", "BM",    split = "val"),
+  compute_nodeR2(BMmu_db, like_pred_mat$BMmu, "Likelihood", "BM+mu", split = "val"),
+  compute_nodeR2(OU_db,   like_pred_mat$OU,   "Likelihood", "OU",    split = "val")
+)
+
+# --- Ridge ---
+nodeR2_ridge <- dplyr::bind_rows(
+  compute_nodeR2(BM_db,   ridge_pred_mat$BM,   "Ridge", "BM",    split = "val"),
+  compute_nodeR2(BMmu_db, ridge_pred_mat$BMmu, "Ridge", "BM+mu", split = "val"),
+  compute_nodeR2(OU_db,   ridge_pred_mat$OU,   "Ridge", "OU",    split = "val")
+)
+
+# --- MLP ---
+nodeR2_mlp <- dplyr::bind_rows(
+  compute_nodeR2(BM_db,   mlp_pred_mat$BM,   "MLP", "BM",    split = "val"),
+  compute_nodeR2(BMmu_db, mlp_pred_mat$BMmu, "MLP", "BM+mu", split = "val"),
+  compute_nodeR2(OU_db,   mlp_pred_mat$OU,   "MLP", "OU",    split = "val")
+)
+
+# --- GNN ---
+nodeR2_gnn <- dplyr::bind_rows(
+  compute_nodeR2(BM_db,   gnn_pred_mat$BM,   "GNN", "BM",    split = "val"),
+  compute_nodeR2(BMmu_db, gnn_pred_mat$BMmu, "GNN", "BM+mu", split = "val"),
+  compute_nodeR2(OU_db,   gnn_pred_mat$OU,   "GNN", "OU",    split = "val")
+)
+
+# --- Combine all ---
+nodeR2_all <- dplyr::bind_rows(
+  nodeR2_like,
+  nodeR2_ridge,
+  nodeR2_mlp,
+  nodeR2_gnn
+) |>
+  dplyr::mutate(
+    model   = factor(model,   levels = c("Likelihood", "Ridge", "MLP", "GNN")),
+    process = factor(process, levels = c("BM", "BM+mu", "OU"))
+  )
+
+head(nodeR2_all)
+
+
+ggplot(nodeR2_all,
+       aes(x = depth, y = R2, color = model)) +
+  geom_point(size = 1.5, alpha = 0.6) +
+  geom_smooth(se = FALSE, method = "loess", linewidth = 1) +
+  facet_wrap(~ process, nrow = 1) +
+  scale_color_viridis_d(option = "D", end = 0.95) +
+  theme_minimal(base_size = 13) +
+  labs(
+    title = "Node-level R² vs depth for Likelihood, Ridge, MLP, and GNN",
+    x = "Distance from root (normalized)",
+    y = "R² per internal node",
+    color = "Model"
+  ) +
+  theme(
+    legend.position = "bottom",
+    strip.background = element_rect(fill = "grey92", color = NA)
+  )
+
+
+```
+
